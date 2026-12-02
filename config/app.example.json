@@ -1,0 +1,7 @@
+{
+  "auth_required": true,
+  "design": "v1.0",
+  "max_active_jobs": 8,
+  "admin_username": "Admin",
+  "admin_password": "change-me-before-start"
+}

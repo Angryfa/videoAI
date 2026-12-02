@@ -1,0 +1,7 @@
+body.design-v1-0 button:not(.sidebar-toggle):not(.sidebar-close) { border: 1px solid rgba(0, 0, 0, .28); border-radius: 9999px; background: #f1f1f1; color: var(--color-obsidian); padding: 9px 20px; margin: 4px 4px 4px 0; min-height: 40px; font: inherit; font-size: 14px; font-weight: 500; cursor: pointer; transition: background .15s ease, border-color .15s ease, transform .15s ease; }
+body.design-v1-0 button:not(.sidebar-toggle):not(.sidebar-close):hover { background: #e5e5e5; border-color: rgba(0, 0, 0, .5); transform: translateY(-1px); }
+body.design-v1-0 button:not(.sidebar-toggle):not(.sidebar-close):active { transform: translateY(0); }
+body.design-v1-0 button:not(.sidebar-toggle):not(.sidebar-close):focus-visible { outline: 2px solid #000; outline-offset: 2px; }
+body.design-v1-0 .sidebar-toggle, body.design-v1-0 .sidebar-close { background: transparent; border: 0; min-height: 0; }
+body.design-v1-0 .menu-icon { display: block; width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; transition: transform .18s ease; }
+body.design-v1-0 .sidebar-toggle:hover .menu-icon { transform: scale(1.08); }

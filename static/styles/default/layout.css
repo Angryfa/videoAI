@@ -1,0 +1,10 @@
+body { max-width: 980px; margin: 32px auto; padding: 0 16px; }
+section { border: 1px solid #d9deea; border-radius: 12px; padding: 20px; margin: 16px 0; background: #fff; }
+.job { border-top: 1px solid #d9deea; padding: 12px 0; }
+.job:first-child { border-top: 0; }
+.view-hidden { display: none !important; }
+body.auth-view .sidebar,
+body.auth-view .sidebar-toggle,
+body.auth-view .sidebar-backdrop,
+body.auth-view .site-header { display: none; }
+body.auth-view .page-content { display: flex; align-items: center; justify-content: center; width: 100%; min-height: 100vh; box-sizing: border-box; margin-left: 0; }

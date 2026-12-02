@@ -1,0 +1,933 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Анализ видео</title>
+  <link rel="stylesheet" href="/static/styles/default/typography.css?v=3">
+  <link rel="stylesheet" href="/static/styles/default/layout.css?v=3">
+  <link rel="stylesheet" href="/static/styles/default/forms.css?v=3">
+  <link rel="stylesheet" href="/static/styles/default/buttons.css?v=3">
+  <link rel="stylesheet" href="/static/styles/default/components.css?v=16">
+  <link rel="stylesheet" href="/static/styles/v1.0/typography.css?v=3">
+  <link rel="stylesheet" href="/static/styles/v1.0/layout.css?v=6">
+  <link rel="stylesheet" href="/static/styles/v1.0/forms.css?v=10">
+  <link rel="stylesheet" href="/static/styles/v1.0/buttons.css?v=10">
+  <link rel="stylesheet" href="/static/styles/v1.0/components.css?v=23">
+</head>
+<body class="design-default">
+  <button class="sidebar-toggle" onclick="toggleSidebar()" aria-label="Открыть меню">
+    <svg class="menu-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+      <path d="M5 7h14M5 12h14M5 17h14"></path>
+    </svg>
+  </button>
+  <div id="sidebarBackdrop" class="sidebar-backdrop" onclick="toggleSidebar(false)"></div>
+  <aside id="sidebar" class="sidebar" aria-label="Разделы приложения">
+    <div class="sidebar-brand"><span class="brand-mark">V</span><span>Анализ видео</span><button class="sidebar-close" onclick="toggleSidebar(false)" aria-label="Закрыть меню">×</button></div>
+    <nav class="sidebar-nav">
+      <a href="#overview" data-view-link="overview" onclick="showView('overview'); return false;">Главная</a>
+      <a href="#jobsSection" data-view-link="jobs" onclick="showView('jobs'); return false;">Задания</a>
+      <a href="#materialsSection" data-view-link="materials" onclick="showView('materials'); return false;">Материалы</a>
+      <a href="#questionSection" data-view-link="chat" onclick="showView('chat'); return false;">Чат по знаниям</a>
+      <a href="#profilesSection" data-view-link="profiles" data-admin-only hidden onclick="showView('profiles'); return false;">Профили анализа</a>
+    </nav>
+  </aside>
+  <header class="site-header">
+    <a id="workspaceTitle" class="brand" href="#overview" onclick="showView('overview'); return false;">Главная</a>
+    <nav class="site-nav" aria-label="Основная навигация">
+      <a href="#overview" onclick="showView('overview'); return false;">Рабочая область</a>
+      <a href="#jobsSection" onclick="showView('jobs'); return false;">Задания</a>
+      <a href="#materialsSection" onclick="showView('materials'); return false;">Материалы</a>
+      <a href="#profilesSection" data-admin-only hidden onclick="showView('profiles'); return false;">Профили анализа</a>
+    </nav>
+    <div class="header-actions"><button id="adminButton" class="admin-button" type="button" onclick="showView('admin')" aria-label="Администрирование" hidden><img src="/static/assets/gear-svgrepo-com.svg" alt="" aria-hidden="true"></button><button id="authButton" type="button" onclick="handleAuthButton()">Войти</button></div>
+  </header>
+  <main id="workspace" class="page-content">
+    <section id="authSection" class="workspace-card auth-page view-section" data-view="auth">
+      <div class="auth-heading">
+        <a class="auth-home-link" href="#overview" onclick="showView('overview'); return false;" aria-label="На главную">
+          <span class="brand-mark">V</span>
+        </a>
+        <h1>Авторизация</h1>
+      </div>
+      <p class="muted">Войдите, чтобы продолжить работу с профилем.</p>
+      <input id="loginUsername" placeholder="Имя пользователя" autocomplete="username">
+      <input id="loginPassword" type="password" placeholder="Пароль" autocomplete="current-password">
+      <button onclick="login()">Войти</button>
+      <div id="authStatus" class="muted"></div>
+    </section>
+    </section>
+  <section id="uploadSection" class="workspace-card upload-card view-section" data-view="overview">
+    <h2>Загрузить материал</h2>
+    <input id="file" type="file" accept="video/mp4,image/jpeg,image/png"><br>
+    <input id="title" placeholder="Название материала"><br>
+    <select id="streamerSelect"><option value="">Без привязки к стримеру</option></select>
+    <select id="profileSelect"><option value="">Профиль по умолчанию</option></select><br>
+    <button id="uploadButton" onclick="upload()">Загрузить и запустить</button>
+    <div id="status">Выберите файл для загрузки.</div>
+  </section>
+  </section>
+  <section id="profilesSection" class="workspace-card view-section" data-view="profiles">
+    <h2>Управление анализом</h2>
+    <div class="profiles-split">
+      <section class="profiles-panel" aria-labelledby="streamersHeading">
+        <h3 id="streamersHeading">Стримеры</h3>
+        <input id="streamerName" placeholder="Имя стримера">
+        <input id="streamerAliases" placeholder="Псевдонимы через запятую">
+        <input id="streamerChannels" placeholder="Каналы/ссылки через запятую">
+        <input id="streamerDescription" placeholder="Описание">
+        <button onclick="createStreamer()">Добавить стримера</button>
+        <div id="streamers" class="muted">Загрузка...</div>
+      </section>
+      <section class="profiles-panel" aria-labelledby="profilesHeading">
+        <h3 id="profilesHeading">Профили анализа</h3>
+        <input id="profileName" placeholder="Название профиля анализа">
+        <input id="profileInstructions" placeholder="Что искать в видео">
+        <button onclick="createProfile()">Добавить профиль</button>
+        <div id="profiles" class="muted">Загрузка...</div>
+      </section>
+    </div>
+  </section>
+  </section>
+  <div class="content-grid">
+  <section id="jobsSection" class="workspace-card view-section" data-view="jobs">
+    <div class="jobs-heading">
+      <div><p class="eyebrow">РАБОЧАЯ ОБЛАСТЬ</p><h1>Задания</h1><p class="section-lead">История анализа видео и вопросов по знаниям.</p></div>
+      <button class="jobs-refresh" onclick="loadAnalyses()">Обновить</button>
+    </div>
+    <div class="jobs-summary" aria-label="Сводка по заданиям">
+      <div class="jobs-stat"><span>Всего</span><strong id="jobsTotal">—</strong></div>
+      <div class="jobs-stat"><span>В работе</span><strong id="jobsActive">—</strong></div>
+      <div class="jobs-stat"><span>Завершено</span><strong id="jobsCompleted">—</strong></div>
+      <div class="jobs-stat"><span>Ошибки</span><strong id="jobsFailed">—</strong></div>
+    </div>
+    <div class="jobs-toolbar"><label for="typeFilter">Тип</label><select id="typeFilter" onchange="resetJobsPagination(); loadAnalyses()"><option value="analysis" selected>Анализ видео</option><option value="question">Вопрос по знаниям</option><option value="">Все типы</option></select><label for="statusFilter">Статус</label><select id="statusFilter" onchange="resetJobsPagination(); loadAnalyses()">
+      <option value="">Все задания</option><option value="queued">В очереди</option>
+      <option value="running">Выполняются</option><option value="completed">Завершены</option>
+      <option value="failed">Ошибки</option><option value="cancelled">Отменены</option>
+    </select><label for="jobsPageSize">На странице</label><select id="jobsPageSize" onchange="jobsPageSize = Number(this.value); resetJobsPagination(); loadAnalyses()"><option value="10">10</option><option value="20" selected>20</option><option value="50">50</option><option value="100">100</option></select></div>
+    <div id="jobs" class="jobs-table-wrap">Загрузка...</div>
+    <div class="jobs-pagination" aria-label="Пагинация заданий">
+      <button id="jobsPrev" onclick="changeJobsPage(-1)">Назад</button>
+      <span id="jobsPageLabel">Страница 1</span>
+      <button id="jobsNext" onclick="changeJobsPage(1)">Вперёд</button>
+    </div>
+  </section>
+  </section>
+  <section id="materialsSection" class="workspace-card view-section" data-view="materials">
+    <div class="materials-heading"><div><p class="eyebrow">БИБЛИОТЕКА</p><h1>Материалы</h1><p class="section-lead">Загруженные видео и исходные файлы для анализа.</p></div><button onclick="loadAssets()">Обновить</button></div>
+    <div class="materials-toolbar"><label for="assetsPageSize">На странице</label><select id="assetsPageSize" onchange="assetsPageSize = Number(this.value); assetsPage = 1; loadAssets()"><option value="10">10</option><option value="20" selected>20</option><option value="50">50</option><option value="100">100</option></select></div>
+    <div id="assets" class="materials-table-wrap">Загрузка...</div>
+    <div class="jobs-pagination" aria-label="Пагинация материалов"><button id="assetsPrev" onclick="changeAssetsPage(-1)">Назад</button><span id="assetsPageLabel">Страница 1</span><button id="assetsNext" onclick="changeAssetsPage(1)">Вперёд</button></div>
+  </section>
+  </section>
+  </div>
+  <section id="questionSection" class="workspace-card question-card view-section" data-view="chat">
+    <h2>Вопрос по сохранённым материалам</h2>
+    <label class="question-mode-label" for="questionMode">Режим ответа</label>
+    <select id="questionMode" class="question-mode"><option value="knowledge" selected>По сохранённым материалам</option><option value="general">Общий ответ модели</option></select>
+    <label class="question-mode-label" for="questionImages">Изображения для вопроса (необязательно)</label>
+    <select id="questionImages" class="question-mode" multiple size="3"><option disabled>Загрузка изображений…</option></select>
+    <div class="question-composer">
+      <input id="question" placeholder="Что известно из загруженных материалов?">
+      <button id="askButton" onclick="ask()" aria-label="Отправить вопрос"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 18V6M7 11l5-5 5 5" /></svg></button>
+    </div>
+    <div class="question-actions">
+      <span id="questionLoading" class="question-loading" hidden>Формируется ответ<span class="loading-dots" aria-hidden="true"></span></span>
+    </div>
+    <div id="answer"></div>
+    <div class="conversation-history">
+      <div class="conversation-history-heading"><h3>История диалогов</h3><button type="button" onclick="loadConversations()">Обновить</button></div>
+      <div id="conversationHistory" class="muted">Загрузка истории…</div>
+    </div>
+  </section>
+  <section id="adminSection" class="workspace-card view-section" data-view="admin">
+    <div class="materials-heading"><div><p class="eyebrow">УПРАВЛЕНИЕ</p><h1>Администрирование</h1><p class="section-lead">Пользователи, токены и доступ к анализу и чату.</p></div></div>
+    <section class="admin-backup-panel" aria-labelledby="backupHeading"><div><h2 id="backupHeading">Резервная копия</h2><p class="section-lead">Сохранить базу данных и загруженные материалы в проверенный архив.</p></div><button type="button" onclick="createBackup()">Создать резервную копию</button><div id="backupStatus" class="muted" role="status"></div></section>
+    <h2>Созданные резервные копии</h2><div id="adminBackups" class="admin-backups">Загрузка...</div>
+    <h2>Пользователи</h2><div id="adminUsers">Загрузка...</div>
+    <h2>Токены</h2><div id="adminTokens">Загрузка...</div>
+  </section>
+  </main>
+  <div id="resultModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modalTitle" onclick="closeModalOnBackdrop(event)">
+    <div class="modal">
+      <div class="modal-header">
+        <h2 id="modalTitle">Результат анализа</h2>
+        <button class="modal-close" onclick="closeResult()" aria-label="Закрыть">×</button>
+      </div>
+      <div id="resultMeta" class="muted"></div>
+      <div id="result" class="muted">Загрузка результата...</div>
+      <div id="evidence" class="result-evidence"></div>
+      <div id="feedbackActions" style="margin-top:14px;">
+        <div id="reviewState" class="muted" style="margin-bottom:8px"></div>
+        <button id="confirmButton" onclick="sendFeedback('confirm')">Подтвердить результат</button>
+        <button id="rejectButton" onclick="sendFeedback('reject')">Отметить как ошибочный</button>
+        <br><textarea id="correctionText" rows="4" style="width:100%; margin-top:8px" placeholder="Если нужно, напишите исправленный вариант результата"></textarea><br>
+        <button onclick="sendCorrection()">Сохранить исправление</button>
+        <button type="button" onclick="loadRevisionHistory()">История ревизий</button>
+        <div id="revisionHistory" class="revision-history" hidden></div>
+      </div>
+    </div>
+  </div>
+  <script>
+    const status = document.getElementById('status');
+    let currentAnalysisId = null;
+    let currentAssetId = null;
+    let currentAnalysisRevision = 1;
+    let jobsPage = 1;
+    let jobsPageSize = 20;
+    let jobsCursor = null;
+    let jobsNextCursor = null;
+    let jobsCursorStack = [];
+    let assetsPage = 1;
+    let assetsPageSize = 20;
+    function toggleSidebar(force) {
+      const mobile = window.matchMedia('(max-width: 700px)').matches;
+      if (mobile) {
+        const shouldOpen = typeof force === 'boolean' ? force : !document.body.classList.contains('sidebar-open');
+        document.body.classList.toggle('sidebar-open', shouldOpen);
+      } else {
+        const shouldClose = typeof force === 'boolean' ? !force : !document.body.classList.contains('sidebar-collapsed');
+        document.body.classList.toggle('sidebar-collapsed', shouldClose);
+      }
+    }
+    function showView(view, options = {}) {
+      const hashes = {overview: '#overview', auth: '#authSection', profiles: '#profilesSection', jobs: '#jobsSection', materials: '#materialsSection', chat: '#questionSection', admin: '#adminSection'};
+      const titles = {overview: 'Главная', auth: 'Авторизация', profiles: 'Профили анализа', jobs: 'Задания', materials: 'Материалы', chat: 'Чат по знаниям', admin: 'Администрирование'};
+      const protectedViews = new Set(['overview', 'profiles', 'jobs', 'materials', 'chat', 'admin']);
+      if (protectedViews.has(view) && !localStorage.getItem('api_token')) {
+        if (view !== 'auth') showView('auth', {fromHistory: true});
+        return;
+      }
+      if (view === 'profiles' && localStorage.getItem('api_role') !== 'admin') {
+        showView('overview', {fromHistory: true});
+        return;
+      }
+      document.body.classList.toggle('auth-view', view === 'auth');
+      document.querySelectorAll('.view-section').forEach(section => {
+        section.classList.toggle('view-hidden', section.dataset.view !== view);
+      });
+      document.querySelectorAll('[data-view-link]').forEach(link => {
+        link.classList.toggle('active', link.dataset.viewLink === view);
+      });
+      const title = document.getElementById('workspaceTitle');
+      if (title) title.textContent = titles[view] || 'Главная';
+      if (hashes[view] && window.location.hash !== hashes[view]) {
+        if (options.fromHistory) history.replaceState({view}, '', hashes[view]);
+        else history.pushState({view}, '', hashes[view]);
+      }
+      if (window.matchMedia('(max-width: 700px)').matches) toggleSidebar(false);
+      if (view === 'admin') loadAdmin();
+      window.scrollTo({top: 0, behavior: 'smooth'});
+    }
+    const viewByHash = {'#authSection': 'auth', '#profilesSection': 'profiles', '#jobsSection': 'jobs', '#materialsSection': 'materials', '#questionSection': 'chat', '#adminSection': 'admin', '#overview': 'overview'};
+    const initialView = viewByHash[window.location.hash] || 'overview';
+    showView(initialView, {fromHistory: true});
+    window.addEventListener('popstate', () => showView(viewByHash[window.location.hash] || 'overview', {fromHistory: true}));
+    async function apiFetch(url, options = {}) {
+      const token = localStorage.getItem('api_token');
+      const headers = new Headers(options.headers || {});
+      if (token) headers.set('Authorization', 'Bearer ' + token);
+      const response = await fetch(url, {...options, headers});
+      if (response.status === 401 && !String(url).startsWith('/api/v1/auth/')) {
+        localStorage.removeItem('api_token');
+        localStorage.removeItem('api_role');
+        localStorage.removeItem('api_access_enabled');
+        updateAuthButton();
+        showView('auth');
+      }
+      return response;
+    }
+    async function openProtectedMedia(url, fragment = '') {
+      const popup = window.open('about:blank', '_blank');
+      if (!popup) { alert('Разрешите открытие новых вкладок для просмотра файла.'); return; }
+      const response = await apiFetch(url);
+      if (!response.ok) {
+        popup.close();
+        const body = await response.json().catch(() => ({}));
+        alert(body.detail || 'Не удалось открыть файл.');
+        return;
+      }
+      const objectUrl = URL.createObjectURL(await response.blob());
+      popup.location.href = objectUrl + fragment;
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
+    }
+    function hasResourceAccess() {
+      return localStorage.getItem('api_access_enabled') !== 'false';
+    }
+    function updateAuthButton() {
+      const button = document.getElementById('authButton');
+      const token = localStorage.getItem('api_token');
+      if (button) button.textContent = token ? 'Выйти' : 'Войти';
+      const adminButton = document.getElementById('adminButton');
+      if (adminButton) adminButton.hidden = localStorage.getItem('api_role') !== 'admin';
+      document.querySelectorAll('[data-admin-only]').forEach(item => {
+        item.hidden = localStorage.getItem('api_role') !== 'admin';
+      });
+    }
+    function handleAuthButton() {
+      if (localStorage.getItem('api_token')) return logout();
+      showView('auth');
+      document.getElementById('authStatus').textContent = '';
+      document.getElementById('loginUsername').focus();
+    }
+    function setAuthFieldState(invalid) {
+      ['loginUsername', 'loginPassword'].forEach(id => {
+        const field = document.getElementById(id);
+        field.classList.toggle('input-error', invalid);
+        field.setAttribute('aria-invalid', invalid ? 'true' : 'false');
+        field.style.setProperty('border-color', invalid ? '#c62828' : '', 'important');
+        field.style.setProperty('background-color', invalid ? '#fff5f5' : '', 'important');
+      });
+    }
+    ['loginUsername', 'loginPassword'].forEach(id => {
+      document.getElementById(id).addEventListener('input', () => setAuthFieldState(false));
+    });
+    async function login() {
+      const username = document.getElementById('loginUsername').value.trim();
+      const password = document.getElementById('loginPassword').value;
+      if (!username || !password) {
+        setAuthFieldState(true);
+        document.getElementById('authStatus').textContent = 'Введите имя пользователя и пароль.';
+        return;
+      }
+      const response = await fetch('/api/v1/auth/token', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({
+        username,
+        password
+      })});
+      const body = await response.json();
+      if (!response.ok) {
+        setAuthFieldState(true);
+        return document.getElementById('authStatus').textContent = body.detail || 'Неверное имя пользователя или пароль.';
+      }
+      setAuthFieldState(false);
+      localStorage.setItem('api_token', body.access_token);
+      localStorage.setItem('api_role', body.role || 'member');
+      localStorage.setItem('api_access_enabled', String(body.access_enabled !== false));
+      document.getElementById('authStatus').textContent = 'Выполнен вход: ' + body.username + ' (' + body.role + ')';
+      updateAuthButton();
+      setTimeout(() => showView('overview'), 500);
+    }
+    async function logout() {
+      if (localStorage.getItem('api_token')) {
+        await fetch('/api/v1/auth/revoke', {method: 'POST', headers: {'Authorization': 'Bearer ' + localStorage.getItem('api_token')}}).catch(() => {});
+      }
+      localStorage.removeItem('api_token');
+      localStorage.removeItem('api_role');
+      localStorage.removeItem('api_access_enabled');
+      updateAuthButton();
+      showView('auth');
+    }
+    updateAuthButton();
+    async function loadAdmin() {
+      if (localStorage.getItem('api_role') !== 'admin') return;
+      const openTokenGroups = new Set(Array.from(document.querySelectorAll('.admin-token-group[open]')).map(group => group.dataset.username));
+      const usersResponse = await apiFetch('/api/v1/admin/users');
+      const tokensResponse = await apiFetch('/api/v1/admin/tokens');
+      const backupsResponse = await apiFetch('/api/v1/admin/backups');
+      if (!usersResponse.ok || !tokensResponse.ok || !backupsResponse.ok) return;
+      const users = (await usersResponse.json()).items || [];
+      const tokenPayload = await tokensResponse.json();
+      const tokens = tokenPayload.items || [];
+      const backups = (await backupsResponse.json()).items || [];
+      document.getElementById('adminBackups').innerHTML = backups.length
+        ? backups.map(item => `<div class="admin-row"><strong>${escapeHtml(item.filename)}</strong><span>${escapeHtml(formatDateTime(item.created_at))}</span><span>${escapeHtml(formatBytes(item.size_bytes))}</span></div>`).join('')
+        : '<span class="muted">Резервных копий пока нет.</span>';
+      const activeAdminCount = users.filter(user => user.role === 'admin' && user.access_enabled).length;
+      document.getElementById('adminUsers').innerHTML = users.map(user => { const soleAdmin = user.role === 'admin' && user.access_enabled && activeAdminCount <= 1; return `<div class="admin-row"><strong>${escapeHtml(user.username)}</strong><span>${escapeHtml(user.role)}</span><span class="admin-access-status ${user.access_enabled ? 'is-enabled' : 'is-disabled'}">${user.access_enabled ? 'Доступ разрешён' : 'Доступ отключён'}</span><button class="admin-access-action ${user.access_enabled ? 'is-danger' : 'is-success'}" ${soleAdmin ? 'disabled title="Единственного администратора отключить нельзя"' : ''} onclick="toggleUserAccess('${user.id}', ${user.access_enabled ? 'false' : 'true'})">${user.access_enabled ? 'Запретить' : 'Разрешить'}</button><button class="admin-issue-token" onclick="issueAdminToken('${user.id}')">Выдать токен</button></div>`; }).join('') || 'Пользователей нет.';
+      const tokenGroups = tokens.reduce((groups, token) => {
+        (groups[token.username] ||= []).push(token);
+        return groups;
+      }, {});
+      const tokenGroupsHtml = Object.entries(tokenGroups).map(([username, userTokens]) => `<details class="admin-token-group" data-username="${escapeHtml(username)}"><summary>${escapeHtml(username)} <small>${userTokens.length} токен${userTokens.length === 1 ? '' : 'а'}</small></summary><div class="admin-token-list"><table class="admin-token-table"><thead><tr><th>Токен</th><th>Статус</th><th>Создан</th><th>Действие</th></tr></thead><tbody>${userTokens.map(token => { const protectedToken = token.role === 'admin' && !token.revoked_at && Number(token.active_token_count) <= 1; return `<tr><td>…${escapeHtml(token.token_prefix)}</td><td>${token.revoked_at ? 'Отозван' : (token.access_enabled ? 'Активен' : 'Заблокирован доступом пользователя')}</td><td>${escapeHtml(formatDateTime(token.created_at))}</td><td class="admin-token-actions">${token.revoked_at ? '' : `<button ${protectedToken ? 'disabled title="Единственный активный токен администратора"' : ''} onclick="revokeAdminToken('${token.id}')">Отозвать</button>`}<button class="danger-action" ${protectedToken ? 'disabled title="Единственный активный токен администратора"' : ''} onclick="deleteAdminToken('${token.id}')">Удалить</button></td></tr>`; }).join('')}</tbody></table></div></details>`).join('');
+      document.getElementById('adminTokens').innerHTML = `<div class="admin-token-summary">Активных: <strong>${Number(tokenPayload.active_count || 0)}</strong> · Отозванных: ${Number(tokenPayload.revoked_count || 0)}</div>` + (tokens.length ? tokenGroupsHtml : '<span class="muted">Токенов пока нет.</span>');
+      document.querySelectorAll('.admin-token-group').forEach(group => { if (openTokenGroups.has(group.dataset.username)) group.open = true; });
+    }
+    async function createBackup() {
+      const status = document.getElementById('backupStatus');
+      const button = document.querySelector('.admin-backup-panel button');
+      if (button.disabled) return;
+      button.disabled = true;
+      status.textContent = 'Создаём и проверяем архив…';
+      try {
+        const response = await apiFetch('/api/v1/admin/backup', {method: 'POST'});
+        const body = await response.json().catch(() => ({}));
+        status.textContent = response.ok
+          ? 'Готово: ' + body.filename + ' · ' + formatBytes(body.size_bytes) + (body.verified ? ' · проверка пройдена' : '')
+          : (body.detail || 'Не удалось создать резервную копию.');
+      } catch (error) {
+        status.textContent = 'Не удалось создать резервную копию.';
+      } finally {
+        button.disabled = false;
+        await loadAdmin();
+      }
+    }
+    async function toggleUserAccess(userId, enabled) {
+      const response = await apiFetch('/api/v1/admin/users/' + userId + '/access', {method: 'PATCH', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({enabled})});
+      if (!response.ok) { const body = await response.json().catch(() => ({})); alert(body.detail || 'Не удалось изменить доступ.'); return; }
+      await loadAdmin();
+    }
+    async function issueAdminToken(userId) {
+      if (!confirm('Выдать этому пользователю новый API-токен?')) return;
+      const response = await apiFetch('/api/v1/admin/users/' + userId + '/tokens', {method: 'POST'});
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        alert(body.detail || 'Не удалось выдать токен.');
+        return;
+      }
+      alert('Новый токен выдан. Сохраните его сейчас — повторно показать секрет нельзя:\n\n' + body.access_token);
+      await loadAdmin();
+    }
+    async function revokeAdminToken(tokenId) {
+      const response = await apiFetch('/api/v1/admin/tokens/' + tokenId + '/revoke', {method: 'PATCH'});
+      if (!response.ok) { const body = await response.json().catch(() => ({})); alert(body.detail || 'Не удалось отозвать токен.'); return; }
+      await loadAdmin();
+    }
+    async function deleteAdminToken(tokenId) {
+      if (!confirm('Удалить этот токен навсегда? Он больше не сможет использоваться.')) return;
+      const response = await apiFetch('/api/v1/admin/tokens/' + tokenId, {method: 'DELETE'});
+      if (response.ok) await loadAdmin();
+      else { const body = await response.json().catch(() => ({})); alert(body.detail || 'Не удалось удалить токен.'); }
+    }
+    const stageLabels = {
+      queued: 'Ожидает запуска', validation: 'Проверка видео', preprocessing: 'Подготовка видео',
+      transcription: 'Whisper: транскрипция речи', vision: 'Qwen: анализ кадров',
+      audio_events: 'YAMNet: анализ звуков',
+      indexing: 'Индексация в базе знаний', retrieval: 'Поиск по знаниям', synthesis: 'Формирование ответа',
+      completed: 'Готово', failed: 'Ошибка', cancelled: 'Отменено'
+    };
+    function formatStage(stage) { return stageLabels[stage] || stage || 'Подготовка'; }
+    async function watchAnalysis(analysisId) {
+      status.textContent = 'Проверяем статус задания...';
+      for (let attempt = 0; attempt < 600; attempt++) {
+        const result = await apiFetch('/api/v1/analyses/' + analysisId);
+        if (!result.ok) {
+          status.textContent = 'Не удалось найти задание: ' + analysisId;
+          return;
+        }
+        const analysis = await result.json();
+        if (analysis.status === 'completed') {
+          status.textContent = 'Обработка завершена. Результат доступен в разделе «Задания».';
+          return;
+        }
+        if (analysis.status === 'failed' || analysis.status === 'cancelled') {
+          status.textContent = (analysis.status === 'cancelled' ? 'Обработка отменена.' : 'Обработка завершилась с ошибкой: ') + (analysis.job_error || 'проверьте задание в разделе «Задания».');
+          return;
+        }
+        const stage = analysis.job_stage ? ' · ' + formatStage(analysis.job_stage) : '';
+        const progress = analysis.job_progress && analysis.job_progress.total_units
+          ? ' (' + (analysis.job_progress.processed_units || 0) + '/' + analysis.job_progress.total_units + ')' : '';
+        status.textContent = 'Статус: ' + analysis.status + stage + progress + '...';
+        await new Promise(resolve => setTimeout(resolve, 1000));
+      }
+      status.textContent = 'Задание всё ещё выполняется. Страница продолжит проверку после обновления.';
+    }
+
+    async function upload() {
+      if (!hasResourceAccess()) {
+        status.textContent = 'Доступ к загрузке и анализу отключён администратором.';
+        return;
+      }
+      const file = document.getElementById('file').files[0];
+      if (!file) return alert('Выберите файл.');
+      const uploadButton = document.getElementById('uploadButton');
+      uploadButton.disabled = true;
+      status.textContent = 'Загрузка файла…';
+      const data = new FormData();
+      data.append('file', file);
+      data.append('title', document.getElementById('title').value || file.name);
+      const streamerId = document.getElementById('streamerSelect').value;
+      const profileId = document.getElementById('profileSelect').value;
+      if (streamerId) data.append('streamer_id', streamerId);
+      if (profileId) data.append('profile_id', profileId);
+      const response = await apiFetch('/api/v1/assets', {
+        method: 'POST',
+        headers: {'Idempotency-Key': crypto.randomUUID()},
+        body: data
+      });
+      const body = await response.json();
+      if (!response.ok) {
+        status.textContent = JSON.stringify(body, null, 2);
+        uploadButton.disabled = false;
+        return;
+      }
+      status.textContent = 'Файл загружен. Запускаем обработку…';
+      const analysisResponse = await apiFetch('/api/v1/analyses', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID()},
+        body: JSON.stringify({asset_id: body.asset_id, profile_id: profileId || null})
+      });
+      const analysisBody = await analysisResponse.json();
+      if (!analysisResponse.ok) {
+        status.textContent = JSON.stringify(analysisBody, null, 2);
+        uploadButton.disabled = false;
+        return;
+      }
+      localStorage.setItem('last_analysis_id', analysisBody.analysis_id);
+      await watchAnalysis(analysisBody.analysis_id);
+      uploadButton.disabled = false;
+    }
+    let questionPending = false;
+    function escapeHtml(value) {
+      return String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
+    }
+    function formatSourceTime(seconds) {
+      if (seconds === null || seconds === undefined || seconds === '') return '';
+      const total = Math.max(0, Number(seconds));
+      const minutes = Math.floor(total / 60);
+      const secs = (total % 60).toFixed(1).padStart(4, '0');
+      return `${minutes}:${secs}`;
+    }
+    function renderQuestionAnswer(body) {
+      const answer = document.getElementById('answer');
+      const text = escapeHtml(body.answer || 'Ответ не получен.');
+      const sources = Array.isArray(body.sources) ? body.sources : [];
+      const sourceHtml = sources.length
+        ? `<div class="answer-sources"><strong>Источники</strong>${sources.map(source => {
+            const time = source.start_sec !== null && source.start_sec !== undefined
+              ? ` · ${formatSourceTime(source.start_sec)}${source.end_sec !== null && source.end_sec !== undefined ? `–${formatSourceTime(source.end_sec)}` : ''}` : '';
+            const target = source.analysis_id ? ` onclick="openSource('${escapeHtml(source.analysis_id)}','${escapeHtml(source.kind || '')}',${source.start_sec ?? 'null'},${source.end_sec ?? 'null'})"` : '';
+            return `<div class="answer-source${source.analysis_id ? ' answer-source-clickable' : ''}"${target} role="${source.analysis_id ? 'button' : 'article'}"><span class="source-badge">${escapeHtml(source.id || '')}</span><span>${escapeHtml(source.title || source.kind || 'Источник')}${escapeHtml(time)}${source.excerpt ? ` — ${escapeHtml(source.excerpt)}` : ''}</span></div>`;
+          }).join('')}</div>` : '';
+      answer.innerHTML = `<div class="answer-text">${text}</div>${sourceHtml}`;
+    }
+    async function openSource(analysisId, kind, startSec, endSec) {
+      await showAnalysis(analysisId);
+      const time = startSec !== null && startSec !== undefined ? formatSourceTime(startSec) + (endSec !== null && endSec !== undefined ? '–' + formatSourceTime(endSec) : '') : '';
+      const box = document.getElementById('evidence');
+      const fragmentLink = currentAssetId && startSec !== null && startSec !== undefined
+        ? '<a href="#" onclick="openProtectedMedia(\'/api/v1/assets/' + encodeURIComponent(currentAssetId) + '/content\', \'#t=' + encodeURIComponent(startSec) + (endSec !== null && endSec !== undefined ? ',' + encodeURIComponent(endSec) : '') + '\'); return false;">Открыть фрагмент видео</a>' : '';
+      box.innerHTML = '<div class="result-block source-focus"><h3>Источник ответа</h3><p>' + escapeHtml(kind || 'Материал') + (time ? ' · ' + escapeHtml(time) : '') + '</p><p class="muted">Открыт связанный результат анализа.</p>' + fragmentLink + '</div>';
+    }
+    async function watchQuestion(questionId) {
+      const answer = document.getElementById('answer');
+      for (let attempt = 0; attempt < 900; attempt += 1) {
+        const response = await apiFetch(`/api/v1/questions/${encodeURIComponent(questionId)}`);
+        const body = await response.json();
+        if (!response.ok) {
+          answer.textContent = body.detail || 'Не удалось получить статус вопроса.';
+          return;
+        }
+        if (body.status === 'completed') {
+          renderQuestionAnswer(body);
+          return;
+        }
+        if (body.status === 'failed' || body.status === 'cancelled') {
+          answer.textContent = body.error || 'Не удалось сформировать ответ.';
+          return;
+        }
+        answer.textContent = body.status === 'running' ? 'Ответ формируется…' : 'Вопрос поставлен в очередь…';
+        await new Promise(resolve => setTimeout(resolve, 1000));
+      }
+      answer.textContent = 'Ответ всё ещё формируется. Обновите страницу позже.';
+    }
+    async function ask() {
+      if (questionPending) return;
+      if (!hasResourceAccess()) {
+        document.getElementById('answer').textContent = 'Доступ к чату отключён администратором.';
+        return;
+      }
+      const input = document.getElementById('question');
+      const button = document.getElementById('askButton');
+      const loading = document.getElementById('questionLoading');
+      const question = input.value.trim();
+      if (!question) {
+        input.focus();
+        return;
+      }
+      questionPending = true;
+      document.getElementById('answer').textContent = '';
+      input.disabled = true;
+      button.disabled = true;
+      loading.hidden = false;
+      try {
+        const image_asset_ids = Array.from(document.getElementById('questionImages').selectedOptions).map(option => option.value);
+        const response = await apiFetch('/api/v1/questions', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID()},
+          body: JSON.stringify({question, mode: document.getElementById('questionMode').value, image_asset_ids})
+        });
+        const body = await response.json();
+        if (response.ok) {
+          if (body.question_id && body.status !== 'completed') await watchQuestion(body.question_id);
+          else renderQuestionAnswer(body);
+        }
+        else document.getElementById('answer').textContent = body.detail || 'Не удалось получить ответ.';
+      } catch (error) {
+        document.getElementById('answer').textContent = 'Не удалось получить ответ. Попробуйте ещё раз.';
+      } finally {
+        questionPending = false;
+        input.disabled = false;
+        button.disabled = false;
+        loading.hidden = true;
+        input.focus();
+      }
+    }
+    async function loadQuestionImages() {
+      const select = document.getElementById('questionImages');
+      if (!select) return;
+      const response = await apiFetch('/api/v1/assets?limit=100');
+      if (!response.ok) return;
+      const body = await response.json();
+      const images = (Array.isArray(body.items) ? body.items : []).filter(item => String(item.media_type || '').startsWith('image/'));
+      select.innerHTML = images.length
+        ? images.map(item => '<option value="' + escapeHtml(item.id) + '">' + escapeHtml(item.title || item.filename || 'Изображение') + '</option>').join('')
+        : '<option disabled>Изображений пока нет</option>';
+    }
+    document.getElementById('question').addEventListener('keydown', event => {
+      if (event.key === 'Enter' && !event.shiftKey) {
+        event.preventDefault();
+        ask();
+      }
+    });
+    async function createStreamer() {
+      const response = await apiFetch('/api/v1/streamers', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({
+        display_name: document.getElementById('streamerName').value,
+        aliases: document.getElementById('streamerAliases').value.split(',').map(value => value.trim()).filter(Boolean),
+        channels: document.getElementById('streamerChannels').value.split(',').map(value => value.trim()).filter(Boolean),
+        description: document.getElementById('streamerDescription').value
+      })});
+      if (!response.ok) return alert('Не удалось создать стримера.');
+      document.getElementById('streamerName').value = '';
+      await loadStreamers();
+    }
+    async function createProfile() {
+      const response = await apiFetch('/api/v1/profiles', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({
+        name: document.getElementById('profileName').value,
+        instructions: document.getElementById('profileInstructions').value,
+        categories: [], language: 'ru'
+      })});
+      if (!response.ok) return alert('Не удалось создать профиль.');
+      document.getElementById('profileName').value = '';
+      await loadProfiles();
+    }
+    async function loadStreamers() {
+      const response = await apiFetch('/api/v1/streamers');
+      const payload = await response.json();
+      const items = Array.isArray(payload) ? payload : (payload.items || []);
+      document.getElementById('streamerSelect').innerHTML = '<option value="">Без привязки к стримеру</option>' +
+        items.map(item => '<option value="' + escapeHtml(item.id) + '">' + escapeHtml(item.display_name) + '</option>').join('');
+      const list = document.getElementById('streamers');
+      if (list) list.innerHTML = items.length
+        ? items.map(item => '<div class="profile-item"><strong>' + escapeHtml(item.display_name) + '</strong><small>' + escapeHtml((item.aliases || []).join(', ') || 'Псевдонимы не указаны') + '</small></div>').join('')
+        : 'Стримеров пока нет.';
+    }
+    async function loadProfiles() {
+      const response = await apiFetch('/api/v1/profiles');
+      const payload = await response.json();
+      const items = Array.isArray(payload) ? payload : (payload.items || []);
+      document.getElementById('profileSelect').innerHTML = '<option value="">Профиль по умолчанию</option>' +
+        items.map(item => '<option value="' + escapeHtml(item.id) + '">' + escapeHtml(item.name) + ' (v' + item.revision + ')</option>').join('');
+      document.getElementById('profiles').innerHTML = items.length
+        ? items.map(item => '<div class="job"><strong>' + escapeHtml(item.name) + '</strong> · версия ' + item.revision + '<br><small>' + escapeHtml(item.instructions || 'Без дополнительных инструкций') + '</small></div>').join('')
+        : 'Профилей пока нет.';
+    }
+    async function loadAnalyses() {
+      const params = new URLSearchParams({limit: String(jobsPageSize)});
+      const selectedType = document.getElementById('typeFilter').value;
+      if (selectedType) params.set('type', selectedType);
+      const selectedStatus = document.getElementById('statusFilter').value;
+      if (selectedStatus) params.set('status', selectedStatus);
+      if (jobsCursor) params.set('cursor', jobsCursor);
+      const response = await apiFetch('/api/v1/jobs?' + params.toString());
+      const payload = await response.json();
+      let items = Array.isArray(payload) ? payload : (payload.items || []);
+      jobsNextCursor = Array.isArray(payload) ? null : payload.next_cursor;
+      const count = status => items.filter(item => item.status === status).length;
+      document.getElementById('jobsTotal').textContent = items.length;
+      document.getElementById('jobsActive').textContent = count('queued') + count('running');
+      document.getElementById('jobsCompleted').textContent = count('completed');
+      document.getElementById('jobsFailed').textContent = count('failed');
+      const jobs = document.getElementById('jobs');
+      if (!items.length) {
+        jobs.innerHTML = '<div class="jobs-empty"><strong>Заданий пока нет</strong><span>Загрузите видео, чтобы запустить первый анализ.</span></div>';
+        updateJobsPagination(false, false);
+        return;
+      }
+      const statusLabels = {queued: 'В очереди', running: 'Выполняется', completed: 'Завершено', failed: 'Ошибка', cancelled: 'Отменено'};
+      jobs.innerHTML = '<table class="jobs-table"><thead><tr><th>Задание</th><th>Тип</th><th>Статус</th><th>Обновлено</th><th>Прогресс</th><th>Действие</th></tr></thead><tbody>' + items.map(item => {
+        const warning = item.warnings && item.warnings.length ? '<br><small class="error">Предупреждение: ' + escapeHtml(item.warnings.join(' ')) + '</small>' : '';
+        const progress = item.progress && item.progress.total_units
+          ? escapeHtml(item.progress.processed_units || 0) + '/' + escapeHtml(item.progress.total_units) : '—';
+        const error = item.error ? '<div class="job-error">' + escapeHtml(item.error) + '</div>' : '';
+        const isQuestion = item.type === 'question';
+        const label = isQuestion ? 'Вопрос по знаниям' : 'Анализ видео';
+        const title = isQuestion ? (item.question || 'Вопрос без текста') : (item.title || 'Без названия');
+        const openButton = !isQuestion && item.analysis_id ? '<button class="job-action" onclick="showAnalysis(\'' + escapeHtml(item.analysis_id) + '\')">Открыть</button>' : (isQuestion && item.question_id ? '<button class="job-action" onclick="openQuestion(\'' + escapeHtml(item.question_id) + '\')">Открыть</button>' : '');
+        const queueAction = (item.status === 'queued' || item.status === 'running') ? '<button class="job-action" onclick="cancelJob(\'' + escapeHtml(item.id) + '\')">Отменить</button>' : ((item.status === 'failed' || item.status === 'cancelled') ? '<button class="job-action" onclick="retryJob(\'' + escapeHtml(item.id) + '\')">Повторить</button>' : '');
+        const stage = item.status === 'running' || item.status === 'queued' ? '<small class="job-stage">' + escapeHtml(formatStage(item.stage)) + '</small>' : '';
+        const reviewLabels = {confirmed: 'Результат подтверждён', rejected: 'Отмечен как ошибочный', corrected: 'Результат исправлен'};
+        const review = !isQuestion && reviewLabels[item.review_status] ? '<small class="job-review-status">' + escapeHtml(reviewLabels[item.review_status]) + '</small>' : '';
+        return '<tr><td><strong>' + escapeHtml(title) + '</strong><small>' + escapeHtml(item.filename || (isQuestion ? 'Вопрос пользователя' : 'Файл не указан')) + '</small><small class="job-id">' + escapeHtml(item.id) + '</small>' + warning + error + '</td><td>' + escapeHtml(label) + '</td><td><span class="job-status status-' + escapeHtml(item.status) + '">' + escapeHtml(statusLabels[item.status] || item.status) + '</span>' + stage + review + '</td><td>' + escapeHtml(formatDateTime(item.updated_at)) + '</td><td>' + progress + '</td><td>' + openButton + queueAction + '</td></tr>';
+      }).join('') + '</tbody></table>';
+      updateJobsPagination(Boolean(jobsNextCursor), true);
+    }
+    function resetJobsPagination() {
+      jobsPage = 1;
+      jobsCursor = null;
+      jobsNextCursor = null;
+      jobsCursorStack = [];
+    }
+    function updateJobsPagination(hasNext, hasItems) {
+      const label = document.getElementById('jobsPageLabel');
+      const previous = document.getElementById('jobsPrev');
+      const next = document.getElementById('jobsNext');
+      label.textContent = hasItems ? 'Страница ' + jobsPage : 'Нет заданий';
+      previous.disabled = jobsCursorStack.length === 0;
+      next.disabled = !hasNext;
+    }
+    function changeJobsPage(delta) {
+      if (delta > 0 && jobsNextCursor) {
+        jobsCursorStack.push(jobsCursor);
+        jobsCursor = jobsNextCursor;
+        jobsPage += 1;
+      } else if (delta < 0 && jobsCursorStack.length) {
+        jobsCursor = jobsCursorStack.pop() || null;
+        jobsPage = Math.max(1, jobsPage - 1);
+      } else return;
+      loadAnalyses();
+    }
+    async function openQuestion(questionId) {
+      const response = await apiFetch('/api/v1/questions/' + encodeURIComponent(questionId));
+      const body = await response.json();
+      showView('chat');
+      if (!response.ok) {
+        document.getElementById('answer').textContent = body.error || body.detail || 'Не удалось открыть вопрос.';
+        return;
+      }
+      if (body.status === 'completed') renderQuestionAnswer(body);
+      else if (body.status === 'queued' || body.status === 'running') watchQuestion(questionId);
+      else document.getElementById('answer').textContent = body.error || body.detail || 'Ответ не сформирован.';
+    }
+    async function loadConversations() {
+      const box = document.getElementById('conversationHistory');
+      const response = await apiFetch('/api/v1/conversations?limit=20');
+      const body = await response.json();
+      if (!response.ok) { box.textContent = body.detail || 'Не удалось загрузить историю.'; return; }
+      const items = Array.isArray(body.items) ? body.items : [];
+      box.innerHTML = items.length ? items.map(item => '<button type="button" class="conversation-item" onclick="openConversation(\'' + escapeHtml(item.id) + '\')"><strong>' + escapeHtml(item.title || 'Диалог без названия') + '</strong><small>' + escapeHtml(formatDateTime(item.updated_at)) + ' · вопросов: ' + escapeHtml(item.question_count || 0) + '</small></button>').join('') : '<span>Диалогов пока нет.</span>';
+    }
+    async function openConversation(conversationId) {
+      const response = await apiFetch('/api/v1/conversations/' + encodeURIComponent(conversationId));
+      const body = await response.json();
+      if (!response.ok) return;
+      const messages = Array.isArray(body.questions) ? body.questions : [];
+      const last = messages[messages.length - 1];
+      if (last) {
+        document.getElementById('question').value = last.question || '';
+        if (last.status === 'completed') renderQuestionAnswer(last);
+        else document.getElementById('answer').textContent = 'Последний вопрос ещё не завершён: ' + (last.status || 'в обработке');
+      }
+    }
+    async function cancelJob(jobId) {
+      const response = await apiFetch('/api/v1/jobs/' + encodeURIComponent(jobId) + '/cancel', {method: 'POST'});
+      if (!response.ok) { const body = await response.json(); alert(body.detail || 'Не удалось отменить задание.'); return; }
+      await loadAnalyses();
+    }
+    async function retryJob(jobId) {
+      const response = await apiFetch('/api/v1/jobs/' + encodeURIComponent(jobId) + '/retry', {method: 'POST'});
+      if (!response.ok) { const body = await response.json(); alert(body.detail || 'Не удалось повторить задание.'); return; }
+      await loadAnalyses();
+    }
+    function formatDateTime(value) {
+      if (!value) return '—';
+      const date = new Date(value);
+      if (Number.isNaN(date.getTime())) return String(value);
+      return new Intl.DateTimeFormat('ru-RU', {
+        day: '2-digit', month: '2-digit', year: 'numeric',
+        hour: '2-digit', minute: '2-digit'
+      }).format(date);
+    }
+    function formatDuration(seconds) {
+      if (seconds === null || seconds === undefined) return '—';
+      const total = Math.round(Number(seconds));
+      return Math.floor(total / 60) + ':' + String(total % 60).padStart(2, '0');
+    }
+    async function loadAssets() {
+      const response = await apiFetch('/api/v1/assets?limit=100');
+      const payload = await response.json();
+      const items = Array.isArray(payload) ? payload : (payload.items || []);
+      const container = document.getElementById('assets');
+      if (!items.length) {
+        container.innerHTML = '<div class="jobs-empty"><strong>Материалов пока нет</strong><span>Загрузите видео, чтобы оно появилось здесь.</span></div>';
+        updateAssetsPagination(0, 0);
+        return;
+      }
+      const totalPages = Math.max(1, Math.ceil(items.length / assetsPageSize));
+      assetsPage = Math.min(Math.max(assetsPage, 1), totalPages);
+      const pageItems = items.slice((assetsPage - 1) * assetsPageSize, assetsPage * assetsPageSize);
+      container.innerHTML = '<table class="jobs-table materials-table"><thead><tr><th>Материал</th><th>Статус</th><th>Длительность</th><th>Размер</th><th>Действие</th></tr></thead><tbody>' + pageItems.map(item => {
+        const warnings = item.technical_warnings && item.technical_warnings.length
+          ? '<small class="error">' + escapeHtml(item.technical_warnings.join(' ')) + '</small>' : '';
+        const preview = item.media_type.startsWith('video/')
+          ? '<a href="#" onclick="openProtectedMedia(\'/api/v1/assets/' + encodeURIComponent(item.id) + '/content\'); return false;">Открыть видео</a>' : '—';
+        return '<tr><td><strong>' + escapeHtml(item.title || 'Без названия') + '</strong><small>' + escapeHtml(item.filename || '—') + '</small><small>' + escapeHtml((item.width || '—') + '×' + (item.height || '—')) + ' · ' + escapeHtml(item.video_codec || item.media_type) + '</small>' + warnings + '</td><td><span class="job-status status-' + escapeHtml(item.status) + '">' + escapeHtml(item.status) + '</span></td><td>' + formatDuration(item.duration_sec) + '</td><td>' + escapeHtml(formatBytes(item.size_bytes)) + '</td><td>' + preview + '</td></tr>';
+      }).join('') + '</tbody></table>';
+      updateAssetsPagination(items.length, totalPages);
+    }
+    function updateAssetsPagination(totalItems, totalPages) {
+      document.getElementById('assetsPageLabel').textContent = totalItems ? 'Страница ' + assetsPage + ' из ' + totalPages : 'Нет материалов';
+      document.getElementById('assetsPrev').disabled = assetsPage <= 1;
+      document.getElementById('assetsNext').disabled = !totalItems || assetsPage >= totalPages;
+    }
+    function changeAssetsPage(delta) {
+      assetsPage += delta;
+      loadAssets();
+    }
+    function formatBytes(bytes) {
+      if (bytes === null || bytes === undefined) return '—';
+      const units = ['Б', 'КБ', 'МБ', 'ГБ'];
+      let value = Number(bytes), index = 0;
+      while (value >= 1024 && index < units.length - 1) { value /= 1024; index += 1; }
+      return (index === 0 ? Math.round(value) : value.toFixed(value >= 10 ? 0 : 1)) + ' ' + units[index];
+    }
+    async function showAnalysis(analysisId) {
+      const result = document.getElementById('result');
+      currentAnalysisId = analysisId;
+      document.getElementById('resultModal').classList.add('open');
+      document.getElementById('resultMeta').textContent = '';
+      result.textContent = 'Загружаем результат...';
+      const response = await apiFetch('/api/v1/analyses/' + encodeURIComponent(analysisId));
+      const analysis = await response.json();
+      if (!response.ok) {
+        result.textContent = JSON.stringify(analysis, null, 2);
+        return;
+      }
+      document.getElementById('modalTitle').textContent = 'Результат: ' + analysis.title;
+      currentAnalysisRevision = analysis.revision || 1;
+      currentAssetId = analysis.asset_id || null;
+      const feedbackActions = document.getElementById('feedbackActions');
+      feedbackActions.hidden = !['completed'].includes(analysis.status);
+      const reviewLabels = {unreviewed: 'Результат ещё не проверен', confirmed: 'Результат подтверждён', rejected: 'Результат отмечен как ошибочный', corrected: 'Результат исправлен'};
+      document.getElementById('reviewState').textContent = reviewLabels[analysis.review_status || 'unreviewed'];
+      document.getElementById('confirmButton').hidden = analysis.review_status === 'confirmed';
+      document.getElementById('rejectButton').hidden = analysis.review_status === 'rejected';
+      document.getElementById('resultMeta').innerHTML =
+        'Файл: ' + escapeHtml(analysis.filename) +
+        ' · <a href="#" onclick="openProtectedMedia(\'/api/v1/assets/' + encodeURIComponent(analysis.asset_id) + '/content\'); return false;">Открыть видео</a>' +
+        (analysis.job_stage ? ' · Этап: ' + escapeHtml(formatStage(analysis.job_stage)) : '') +
+        (analysis.model_id ? ' · Модель: ' + escapeHtml(analysis.model_id) : '') +
+        (analysis.model_revision ? ' · Конфигурация: ' + escapeHtml(analysis.model_revision) : '');
+      if (analysis.status !== 'completed') {
+        const statusText = analysis.status === 'failed' ? 'Задание завершилось с ошибкой.'
+          : analysis.status === 'cancelled' ? 'Задание отменено.' : 'Задание ещё выполняется.';
+        const detail = analysis.job_error || (analysis.job_stage ? 'Текущий этап: ' + formatStage(analysis.job_stage) : 'Результат пока не готов.');
+        result.innerHTML = '<div class="result-block"><h3>' + escapeHtml(statusText) + '</h3><p class="' + (analysis.status === 'failed' ? 'error' : 'muted') + '">' + escapeHtml(detail) + '</p></div>';
+        document.getElementById('evidence').innerHTML = '';
+        return;
+      }
+      const transcript = (analysis.transcript || '').trim();
+      const audioEvents = Array.isArray(analysis.audio_events) ? analysis.audio_events : [];
+      const warnings = Array.isArray(analysis.warnings) ? analysis.warnings : [];
+      const eventsHtml = audioEvents.length
+        ? '<div class="result-block"><h3>Звуковые события</h3><ul>' + audioEvents.slice(0, 10).map(event => {
+            const interval = Number.isFinite(Number(event.start_sec)) && Number.isFinite(Number(event.end_sec))
+              ? ` · ${Number(event.start_sec).toFixed(1)}–${Number(event.end_sec).toFixed(1)} сек` : '';
+            return '<li>' + escapeHtml(event.label || 'Событие') + escapeHtml(interval) + ' · ' + escapeHtml((Number(event.score || 0) * 100).toFixed(1)) + '%</li>';
+          }).join('') + '</ul><small class="muted">Оценка классификатора, не вероятность правильности ответа.</small></div>'
+        : '';
+      const transcriptHtml = transcript
+        ? '<div class="result-block"><h3>Транскрипция речи</h3><p class="result-pre">' + escapeHtml(transcript) + '</p></div>'
+        : '<div class="result-block"><h3>Транскрипция речи</h3><p class="muted">Речь не обнаружена или транскрипция недоступна.</p></div>';
+      const warningsHtml = '<div class="result-block"><h3>Предупреждения</h3><p class="' + (warnings.length ? 'error' : 'muted') + '">' + escapeHtml(warnings.join(' ') || 'Нет') + '</p></div>';
+      result.innerHTML = '<div class="result-block"><h3>Резюме</h3><p class="result-pre">' + escapeHtml(analysis.summary || 'Резюме пока отсутствует.') + '</p></div>' + transcriptHtml + eventsHtml + warningsHtml +
+        '<div class="result-links"><button type="button" onclick="loadEvidence(\'segments\')">Сегменты</button><button type="button" onclick="loadEvidence(\'events\')">События</button><button type="button" onclick="loadEvidence(\'frames\')">Кадры</button></div>';
+      document.getElementById('evidence').innerHTML = '';
+      document.getElementById('revisionHistory').hidden = true;
+      document.getElementById('revisionHistory').innerHTML = '';
+    }
+    async function loadRevisionHistory() {
+      if (!currentAnalysisId) return;
+      const box = document.getElementById('revisionHistory');
+      box.hidden = false;
+      box.innerHTML = '<div class="muted">Загружаем историю…</div>';
+      const response = await apiFetch('/api/v1/analyses/' + encodeURIComponent(currentAnalysisId) + '/revisions');
+      const body = await response.json();
+      if (!response.ok) { box.innerHTML = '<p class="error">' + escapeHtml(body.detail || 'Не удалось загрузить историю.') + '</p>'; return; }
+      const items = Array.isArray(body.items) ? body.items : [];
+      if (!items.length) { box.innerHTML = '<p class="muted">История пока пуста.</p>'; return; }
+      box.innerHTML = '<h3>История ревизий</h3>' + items.map(item => {
+        const source = item.source === 'model' ? 'Исходный результат модели' : item.source === 'restore' ? 'Восстановление версии' : item.source === 'legacy_current' ? 'Сохранённый текущий результат' : 'Исправление';
+        const current = Number(item.revision) === Number(currentAnalysisRevision);
+        return '<div class="revision-item"><strong>Ревизия ' + escapeHtml(item.revision) + '</strong> · ' + escapeHtml(source) + ' · ' + escapeHtml(formatDateTime(item.created_at)) + '<br><span class="result-pre">' + escapeHtml(item.summary || 'Пустой результат') + '</span>' + (current ? ' <span class="muted">(текущая)</span>' : ' <button type="button" onclick="restoreRevision(' + Number(item.revision) + ')">Восстановить</button>') + '</div>';
+      }).join('');
+    }
+    async function restoreRevision(revision) {
+      if (!currentAnalysisId || !confirm('Восстановить ревизию ' + revision + '?')) return;
+      const response = await apiFetch('/api/v1/analyses/' + encodeURIComponent(currentAnalysisId) + '/revisions/' + revision + '/restore', {method: 'POST'});
+      const body = await response.json();
+      if (!response.ok) return alert(body.detail || 'Не удалось восстановить ревизию.');
+      alert('Ревизия восстановлена. Создана новая текущая версия.');
+      await showAnalysis(currentAnalysisId);
+      await loadAnalyses();
+      await loadRevisionHistory();
+    }
+    async function loadEvidence(kind) {
+      if (!currentAnalysisId) return;
+      const box = document.getElementById('evidence');
+      box.innerHTML = '<div class="muted">Загружаем данные…</div>';
+      const response = await apiFetch('/api/v1/analyses/' + encodeURIComponent(currentAnalysisId) + '/' + kind + '?limit=100');
+      const body = await response.json();
+      if (!response.ok) { box.innerHTML = '<p class="error">' + escapeHtml(body.detail || 'Не удалось загрузить данные.') + '</p>'; return; }
+      const items = Array.isArray(body.items) ? body.items : [];
+      if (!items.length) { box.innerHTML = '<div class="result-block"><h3>' + escapeHtml(kind === 'segments' ? 'Сегменты' : kind === 'events' ? 'События' : 'Кадры') + '</h3><p class="muted">Нет сохранённых элементов.</p></div>'; return; }
+      const title = kind === 'segments' ? 'Сегменты транскрипции' : kind === 'events' ? 'События' : 'Кадры';
+      box.innerHTML = '<div class="result-block"><h3>' + title + '</h3><div class="evidence-list">' + items.map(item => {
+        const time = item.timestamp_sec !== undefined ? formatSourceTime(item.timestamp_sec) : (item.start_sec !== null && item.start_sec !== undefined ? formatSourceTime(item.start_sec) + (item.end_sec !== null && item.end_sec !== undefined ? '–' + formatSourceTime(item.end_sec) : '') : '');
+        const text = kind === 'segments' ? item.text : kind === 'events' ? item.label : ('Кадр ' + (time || 'без таймкода'));
+        const detail = kind === 'events' && item.category ? ' · ' + item.category : '';
+        const frameLink = kind === 'frames' ? '<a href="#" onclick="openProtectedMedia(\'/api/v1/analyses/' + encodeURIComponent(currentAnalysisId) + '/frames/' + encodeURIComponent(item.id) + '/content\'); return false;">Открыть кадр</a>' : '';
+        return '<div class="evidence-item"><span class="evidence-time">' + escapeHtml(time || '—') + '</span><span>' + (kind === 'frames' ? frameLink : escapeHtml(text || '—') + escapeHtml(detail)) + '</span></div>';
+      }).join('') + '</div></div>';
+    }
+    async function sendFeedback(action) {
+      if (!currentAnalysisId) return;
+      const response = await apiFetch('/api/v1/feedback', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({target_type: 'analysis', target_id: currentAnalysisId, action, expected_revision: currentAnalysisRevision})
+      });
+      const body = await response.json();
+      if (!response.ok) return alert(body.detail || 'Не удалось сохранить обратную связь.');
+      alert(action === 'confirm' ? 'Результат подтверждён.' : 'Результат отмечен как ошибочный.');
+      await showAnalysis(currentAnalysisId);
+      await loadAnalyses();
+    }
+    async function sendCorrection() {
+      const corrected = document.getElementById('correctionText').value.trim();
+      if (!corrected || !currentAnalysisId) return alert('Введите исправленный результат.');
+      const response = await apiFetch('/api/v1/feedback', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({target_type: 'analysis', target_id: currentAnalysisId, action: 'correct', expected_revision: currentAnalysisRevision, corrected_value: {summary: corrected}})
+      });
+      const body = await response.json();
+      if (!response.ok) return alert(body.detail || 'Не удалось сохранить исправление.');
+      alert('Исправление сохранено.');
+      document.getElementById('correctionText').value = '';
+      await showAnalysis(currentAnalysisId);
+      await loadAnalyses();
+    }
+    function closeResult() {
+      document.getElementById('resultModal').classList.remove('open');
+    }
+    function closeModalOnBackdrop(event) {
+      if (event.target.id === 'resultModal') closeResult();
+    }
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape') closeResult();
+    });
+    function escapeHtml(value) {
+      return String(value).replace(/[&<>'"]/g, character => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[character]));
+    }
+    loadAnalyses();
+    loadAssets();
+    loadConversations();
+    loadQuestionImages();
+    loadStreamers();
+    loadProfiles();
+    setInterval(loadAnalyses, 3000);
+    setInterval(loadAssets, 5000);
+    setInterval(loadConversations, 5000);
+    setInterval(loadQuestionImages, 5000);
+  </script>
+</body>
+</html>

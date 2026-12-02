@@ -1,0 +1,4 @@
+body { font: 16px system-ui, sans-serif; color: #172033; background: #fbfcff; }
+.muted { color: #667085; }
+.ok { color: #16794c; }
+.error { color: #a22; }

@@ -1,0 +1,9 @@
+body.design-v1-0 input, body.design-v1-0 select, body.design-v1-0 textarea { box-sizing: border-box; border: 1px solid rgba(0, 0, 0, .34); border-radius: 9999px; background: #fafafa; color: var(--color-obsidian); padding: 10px 16px; margin: 4px 4px 4px 0; font: inherit; font-size: 16px; line-height: 1.5; min-height: 44px; }
+body.design-v1-0 select { appearance: none; padding-right: 44px; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 14 14'%3E%3Cpath d='M3 5.25 7 9l4-3.75' fill='none' stroke='%23252525' stroke-linecap='round' stroke-linejoin='round' stroke-width='1.5'/%3E%3C/svg%3E"); background-position: right 14px center; background-repeat: no-repeat; background-size: 14px 14px; }
+body.design-v1-0 input:hover, body.design-v1-0 select:hover, body.design-v1-0 textarea:hover { border-color: rgba(0, 0, 0, .58); background: #fff; }
+body.design-v1-0 textarea { border-radius: 6px; width: 100%; }
+body.design-v1-0 input[type="file"] { background: #fafafa; border-color: rgba(0, 0, 0, .42); }
+body.design-v1-0 input::placeholder { color: var(--color-graphite); }
+body.design-v1-0 input:focus, body.design-v1-0 select:focus, body.design-v1-0 textarea:focus { outline: 2px solid rgba(0, 0, 0, .14); outline-offset: 2px; border-color: #000; }
+body.design-v1-0 .input-error { border-color: #c62828 !important; background: #fff5f5 !important; box-shadow: 0 0 0 2px rgba(198,40,40,.14); }
+@media (max-width: 700px) { body.design-v1-0 input, body.design-v1-0 select { max-width: 100%; } }
