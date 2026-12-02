@@ -61,7 +61,7 @@
     <h2>Загрузить материал</h2>
     <input id="file" type="file" accept="video/mp4,image/jpeg,image/png"><br>
     <input id="title" placeholder="Название материала"><br>
-    <select id="streamerSelect"><option value="">Без привязки к стримеру</option></select>
+    <select id="streamerSelect"><option value="">Выберите стримера (обязательно для видео)</option></select>
     <select id="profileSelect"><option value="">Профиль по умолчанию</option></select><br>
     <button id="uploadButton" onclick="upload()">Загрузить и запустить</button>
     <div id="status">Выберите файл для загрузки.</div>
@@ -126,6 +126,8 @@
     <h2>Вопрос по сохранённым материалам</h2>
     <label class="question-mode-label" for="questionMode">Режим ответа</label>
     <select id="questionMode" class="question-mode"><option value="knowledge" selected>По сохранённым материалам</option><option value="general">Общий ответ модели</option></select>
+    <label class="question-mode-label" for="questionStreamer">Область материалов</label>
+    <select id="questionStreamer" class="question-mode"><option value="">Все стримеры</option></select>
     <label class="question-mode-label" for="questionImages">Изображения для вопроса (необязательно)</label>
     <select id="questionImages" class="question-mode" multiple size="3"><option disabled>Загрузка изображений…</option></select>
     <div class="question-composer">
@@ -331,7 +333,7 @@
       const tokens = tokenPayload.items || [];
       const backups = (await backupsResponse.json()).items || [];
       document.getElementById('adminBackups').innerHTML = backups.length
-        ? backups.map(item => `<div class="admin-row"><strong>${escapeHtml(item.filename)}</strong><span>${escapeHtml(formatDateTime(item.created_at))}</span><span>${escapeHtml(formatBytes(item.size_bytes))}</span></div>`).join('')
+        ? backups.map(item => `<div class="admin-row"><strong>${escapeHtml(item.filename)}</strong><span>${escapeHtml(formatDateTime(item.created_at))}</span><span>${escapeHtml(formatBytes(item.size_bytes))}</span><button type="button" onclick="verifyBackup('${escapeHtml(item.filename)}', this)">Проверить</button></div>`).join('')
         : '<span class="muted">Резервных копий пока нет.</span>';
       const activeAdminCount = users.filter(user => user.role === 'admin' && user.access_enabled).length;
       document.getElementById('adminUsers').innerHTML = users.map(user => { const soleAdmin = user.role === 'admin' && user.access_enabled && activeAdminCount <= 1; return `<div class="admin-row"><strong>${escapeHtml(user.username)}</strong><span>${escapeHtml(user.role)}</span><span class="admin-access-status ${user.access_enabled ? 'is-enabled' : 'is-disabled'}">${user.access_enabled ? 'Доступ разрешён' : 'Доступ отключён'}</span><button class="admin-access-action ${user.access_enabled ? 'is-danger' : 'is-success'}" ${soleAdmin ? 'disabled title="Единственного администратора отключить нельзя"' : ''} onclick="toggleUserAccess('${user.id}', ${user.access_enabled ? 'false' : 'true'})">${user.access_enabled ? 'Запретить' : 'Разрешить'}</button><button class="admin-issue-token" onclick="issueAdminToken('${user.id}')">Выдать токен</button></div>`; }).join('') || 'Пользователей нет.';
@@ -360,6 +362,23 @@
       } finally {
         button.disabled = false;
         await loadAdmin();
+      }
+    }
+    async function verifyBackup(filename, button) {
+      if (button.disabled) return;
+      const status = document.getElementById('backupStatus');
+      button.disabled = true;
+      status.textContent = 'Проверяем архив…';
+      try {
+        const response = await apiFetch('/api/v1/admin/backups/' + encodeURIComponent(filename) + '/verify', {method: 'POST'});
+        const body = await response.json().catch(() => ({}));
+        status.textContent = response.ok
+          ? 'Проверка пройдена: ' + body.filename
+          : (body.detail || 'Проверка резервной копии не пройдена.');
+      } catch (error) {
+        status.textContent = 'Проверка резервной копии не выполнена.';
+      } finally {
+        button.disabled = false;
       }
     }
     async function toggleUserAccess(userId, enabled) {
@@ -397,6 +416,26 @@
       completed: 'Готово', failed: 'Ошибка', cancelled: 'Отменено'
     };
     function formatStage(stage) { return stageLabels[stage] || stage || 'Подготовка'; }
+    function formatDurationMs(milliseconds) {
+      const value = Math.max(0, Number(milliseconds) || 0);
+      if (value < 1000) return Math.round(value) + ' мс';
+      const seconds = value / 1000;
+      if (seconds < 60) return seconds.toFixed(1) + ' с';
+      const minutes = Math.floor(seconds / 60);
+      return minutes + ' мин ' + Math.round(seconds % 60) + ' с';
+    }
+    function progressTiming(progress, stage, status) {
+      if (!progress || typeof progress !== 'object') return '';
+      const parts = [];
+      if (progress.queue_wait_ms !== undefined) parts.push('очередь ' + formatDurationMs(progress.queue_wait_ms));
+      if (status === 'running' && progress.stage_started_at) {
+        const started = Date.parse(progress.stage_started_at);
+        if (!Number.isNaN(started)) parts.push('этап ' + formatDurationMs(Date.now() - started));
+      } else if (progress.stages && progress.stages[stage] && progress.stages[stage].duration_ms !== undefined) {
+        parts.push('этап ' + formatDurationMs(progress.stages[stage].duration_ms));
+      }
+      return parts.join(' · ');
+    }
     async function watchAnalysis(analysisId) {
       status.textContent = 'Проверяем статус задания...';
       for (let attempt = 0; attempt < 600; attempt++) {
@@ -430,13 +469,17 @@
       }
       const file = document.getElementById('file').files[0];
       if (!file) return alert('Выберите файл.');
+      const streamerId = document.getElementById('streamerSelect').value;
+      if (file.type.startsWith('video/') && !streamerId) {
+        status.textContent = 'Для видео выберите стримера.';
+        return;
+      }
       const uploadButton = document.getElementById('uploadButton');
       uploadButton.disabled = true;
       status.textContent = 'Загрузка файла…';
       const data = new FormData();
       data.append('file', file);
       data.append('title', document.getElementById('title').value || file.name);
-      const streamerId = document.getElementById('streamerSelect').value;
       const profileId = document.getElementById('profileSelect').value;
       if (streamerId) data.append('streamer_id', streamerId);
       if (profileId) data.append('profile_id', profileId);
@@ -542,10 +585,11 @@
       loading.hidden = false;
       try {
         const image_asset_ids = Array.from(document.getElementById('questionImages').selectedOptions).map(option => option.value);
+        const streamerId = document.getElementById('questionStreamer').value;
         const response = await apiFetch('/api/v1/questions', {
           method: 'POST',
           headers: {'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID()},
-          body: JSON.stringify({question, mode: document.getElementById('questionMode').value, image_asset_ids})
+          body: JSON.stringify({question, mode: document.getElementById('questionMode').value, streamer_ids: streamerId ? [streamerId] : [], image_asset_ids})
         });
         const body = await response.json();
         if (response.ok) {
@@ -605,8 +649,13 @@
       const response = await apiFetch('/api/v1/streamers');
       const payload = await response.json();
       const items = Array.isArray(payload) ? payload : (payload.items || []);
-      document.getElementById('streamerSelect').innerHTML = '<option value="">Без привязки к стримеру</option>' +
+      document.getElementById('streamerSelect').innerHTML = '<option value="">Выберите стримера (обязательно для видео)</option>' +
         items.map(item => '<option value="' + escapeHtml(item.id) + '">' + escapeHtml(item.display_name) + '</option>').join('');
+      const questionStreamer = document.getElementById('questionStreamer');
+      if (questionStreamer) {
+        questionStreamer.innerHTML = '<option value="">Все стримеры</option>' +
+          items.map(item => '<option value="' + escapeHtml(item.id) + '">' + escapeHtml(item.display_name) + '</option>').join('');
+      }
       const list = document.getElementById('streamers');
       if (list) list.innerHTML = items.length
         ? items.map(item => '<div class="profile-item"><strong>' + escapeHtml(item.display_name) + '</strong><small>' + escapeHtml((item.aliases || []).join(', ') || 'Псевдонимы не указаны') + '</small></div>').join('')
@@ -647,8 +696,12 @@
       const statusLabels = {queued: 'В очереди', running: 'Выполняется', completed: 'Завершено', failed: 'Ошибка', cancelled: 'Отменено'};
       jobs.innerHTML = '<table class="jobs-table"><thead><tr><th>Задание</th><th>Тип</th><th>Статус</th><th>Обновлено</th><th>Прогресс</th><th>Действие</th></tr></thead><tbody>' + items.map(item => {
         const warning = item.warnings && item.warnings.length ? '<br><small class="error">Предупреждение: ' + escapeHtml(item.warnings.join(' ')) + '</small>' : '';
-        const progress = item.progress && item.progress.total_units
+        const progressValue = item.progress && item.progress.total_units
           ? escapeHtml(item.progress.processed_units || 0) + '/' + escapeHtml(item.progress.total_units) : '—';
+        const progressDetails = progressTiming(item.progress, item.stage, item.status);
+        const progress = progressDetails
+          ? progressValue + '<small class="job-progress-detail">' + escapeHtml(progressDetails) + '</small>'
+          : progressValue;
         const error = item.error ? '<div class="job-error">' + escapeHtml(item.error) + '</div>' : '';
         const isQuestion = item.type === 'question';
         const label = isQuestion ? 'Вопрос по знаниям' : 'Анализ видео';

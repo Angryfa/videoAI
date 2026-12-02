@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import math
 import mimetypes
 import os
@@ -23,7 +24,7 @@ from typing import Any, Optional
 from fastapi import BackgroundTasks, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from app.models import (
@@ -31,6 +32,7 @@ from app.models import (
     run_qwen_image_question,
     run_qwen_question,
     run_qwen_visual,
+    parse_qwen_visual_result,
     run_whisper_transcription,
     run_yamnet_events,
 )
@@ -43,6 +45,7 @@ DB_PATH = DATA_DIR / "app.db"
 STATIC_DIR = ROOT / "static"
 MODEL_CONFIG_PATH = ROOT / "config" / "model.json"
 APP_CONFIG_PATH = ROOT / "config" / "app.json"
+LOGGER = logging.getLogger("ai_video")
 
 
 def app_config() -> dict[str, Any]:
@@ -70,8 +73,10 @@ env_auth_required = os.environ.get("AUTH_REQUIRED")
 AUTH_REQUIRED = (env_auth_required.lower() in {"1", "true", "yes"}) if env_auth_required is not None else bool(app_config()["auth_required"])
 MAX_VIDEO_BYTES = 500 * 1024 * 1024
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_IMAGE_PIXELS = 20_000_000
 VIDEO_TYPES = {"video/mp4"}
 IMAGE_TYPES = {"image/jpeg", "image/png"}
+WORKER_STARTED = False
 
 app = FastAPI(
     title="Сервис анализа видео и база знаний",
@@ -114,6 +119,10 @@ def _swagger_example(path: str, method: str, status: str) -> dict[str, Any]:
         return {}
     if method == "post" and (path.endswith("/analyses") or path.endswith("/questions") or "/cancel" in path or "/retry" in path):
         return {"status": "queued", "job_id": "uuid"}
+    if path.endswith("/knowledge") and method == "post":
+        return {"id": "uuid", "job_id": "uuid", "status": "queued", "revision": 1}
+    if path.startswith("/api/v1/knowledge/") and method == "patch":
+        return {"id": "uuid", "job_id": "uuid", "status": "queued", "revision": 2}
     if "/content" in path:
         return {"content_type": "video/mp4", "description": "Бинарное содержимое файла"}
     return {"id": "uuid", "status": "completed"}
@@ -209,6 +218,11 @@ def custom_openapi() -> dict[str, Any]:
                 operation.setdefault("responses", {})["401"] = _error_response("Требуется действительный Bearer-токен.", "HTTP_401")
                 if path.startswith("/api/v1/admin/"):
                     operation.setdefault("responses", {})["403"] = _error_response("Недостаточно прав администратора.", "HTTP_403")
+            if path == "/api/v1/ready":
+                operation.setdefault("responses", {})["503"] = {
+                    "description": "Один или несколько компонентов ещё не готовы.",
+                    "content": {"application/json": {"examples": {"Сервис не готов": {"value": {"status": "not_ready", "checks": {"database": "ok", "worker": "starting"}}}}}},
+                }
             if "{" in path:
                 operation.setdefault("responses", {})["404"] = _error_response("Запрошенный ресурс не найден.", "HTTP_404")
             if method in {"post", "patch"}:
@@ -240,7 +254,7 @@ def selected_design() -> str:
 @app.exception_handler(HTTPException)
 async def http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
     """Return one predictable error shape while keeping the legacy detail field."""
-    request_id = str(uuid.uuid4())
+    request_id = getattr(request.state, "request_id", str(uuid.uuid4()))
     detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
     message = detail.get("message", str(exc.detail))
     return JSONResponse(
@@ -252,7 +266,7 @@ async def http_exception_handler(request: Request, exc: HTTPException) -> JSONRe
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
-    request_id = str(uuid.uuid4())
+    request_id = getattr(request.state, "request_id", str(uuid.uuid4()))
     return JSONResponse(
         status_code=422,
         content={
@@ -263,12 +277,45 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 
 
 @app.middleware("http")
+async def request_context(request: Request, call_next):
+    started = time.monotonic()
+    supplied = request.headers.get("x-request-id", "").strip()
+    request_id = supplied[:100] if supplied and re.fullmatch(r"[A-Za-z0-9._:-]{1,100}", supplied) else str(uuid.uuid4())
+    request.state.request_id = request_id
+    try:
+        response = await call_next(request)
+    except Exception:
+        LOGGER.exception("request_id=%s method=%s path=%s unhandled_exception", request_id, request.method, request.url.path)
+        raise
+    response.headers["X-Request-ID"] = request_id
+    LOGGER.info("request_id=%s method=%s path=%s status=%s duration_ms=%.1f",
+                request_id, request.method, request.url.path, response.status_code,
+                (time.monotonic() - started) * 1000)
+    return response
+
+
+@app.middleware("http")
 async def optional_auth(request, call_next):
     if AUTH_REQUIRED and request.url.path.startswith("/api/v1/") and not request.url.path.startswith("/api/v1/auth/") and request.url.path != "/api/v1/health":
         try:
             current_user(request.headers.get("authorization"))
         except HTTPException as exc:
-            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+            request_id = getattr(request.state, "request_id", str(uuid.uuid4()))
+            detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
+            message = detail.get("message", str(exc.detail))
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={
+                    "error": {
+                        "code": f"HTTP_{exc.status_code}",
+                        "message": message,
+                        "details": detail,
+                        "request_id": request_id,
+                    },
+                    "detail": message,
+                },
+                headers=exc.headers,
+            )
     return await call_next(request)
 
 
@@ -321,6 +368,8 @@ def model_config() -> dict[str, Any]:
         "audio_events_model": str(ROOT / "data" / "models" / "yamnet"),
         "yamnet_python_bin": str(ROOT / ".venv-yamnet" / "bin" / "python"),
         "yamnet_timeout_seconds": 300,
+        "audio_event_categories": ["music", "laughter", "shout"],
+        "audio_event_min_score": 0.05,
     }
     try:
         with MODEL_CONFIG_PATH.open("r", encoding="utf-8") as config_file:
@@ -409,6 +458,7 @@ def init_db() -> None:
                 status TEXT NOT NULL,
                 transcript TEXT NOT NULL DEFAULT '',
                 summary TEXT NOT NULL DEFAULT '',
+                structured_result TEXT NOT NULL DEFAULT '{}',
                 audio_events TEXT NOT NULL DEFAULT '[]',
                 warnings TEXT NOT NULL DEFAULT '[]',
                 review_status TEXT NOT NULL DEFAULT 'unreviewed',
@@ -421,6 +471,7 @@ def init_db() -> None:
                 analysis_id TEXT NOT NULL,
                 revision INTEGER NOT NULL,
                 summary TEXT NOT NULL DEFAULT '',
+                structured_result TEXT NOT NULL DEFAULT '{}',
                 transcript TEXT NOT NULL DEFAULT '',
                 audio_events TEXT NOT NULL DEFAULT '[]',
                 warnings TEXT NOT NULL DEFAULT '[]',
@@ -663,6 +714,8 @@ def ensure_configured_admin() -> None:
             connection.execute("ALTER TABLE analyses ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
         if "review_status" not in analysis_columns:
             connection.execute("ALTER TABLE analyses ADD COLUMN review_status TEXT NOT NULL DEFAULT 'unreviewed'")
+        if "structured_result" not in analysis_columns:
+            connection.execute("ALTER TABLE analyses ADD COLUMN structured_result TEXT NOT NULL DEFAULT '{}'")
         # Keep immutable snapshots of model output and subsequent corrections.
         # Older installations did not have this table; their current value is
         # retained as a legacy snapshot so no existing result is lost.
@@ -672,6 +725,7 @@ def ensure_configured_admin() -> None:
                 analysis_id TEXT NOT NULL,
                 revision INTEGER NOT NULL,
                 summary TEXT NOT NULL DEFAULT '',
+                structured_result TEXT NOT NULL DEFAULT '{}',
                 transcript TEXT NOT NULL DEFAULT '',
                 audio_events TEXT NOT NULL DEFAULT '[]',
                 warnings TEXT NOT NULL DEFAULT '[]',
@@ -682,6 +736,9 @@ def ensure_configured_admin() -> None:
                 FOREIGN KEY(analysis_id) REFERENCES analyses(id)
             )"""
         )
+        revision_columns = {row[1] for row in connection.execute("PRAGMA table_info(analysis_revisions)").fetchall()}
+        if "structured_result" not in revision_columns:
+            connection.execute("ALTER TABLE analysis_revisions ADD COLUMN structured_result TEXT NOT NULL DEFAULT '{}'")
         connection.execute(
             """CREATE TABLE IF NOT EXISTS result_revisions (
                 id TEXT PRIMARY KEY,
@@ -701,7 +758,7 @@ def ensure_configured_admin() -> None:
             for value in connection.execute(f"SELECT * FROM {table}").fetchall():
                 _save_result_revision(connection, target_type, value["id"], int(value["revision"] or 1), value, "legacy_current", None, value["updated_at"] or value["created_at"])
         existing_revision_rows = connection.execute(
-            "SELECT id, asset_id, revision, summary, transcript, audio_events, warnings, review_status, created_at FROM analyses"
+            "SELECT id, asset_id, revision, summary, structured_result, transcript, audio_events, warnings, review_status, created_at FROM analyses"
         ).fetchall()
         for analysis in existing_revision_rows:
             if not connection.execute(
@@ -710,12 +767,12 @@ def ensure_configured_admin() -> None:
             ).fetchone():
                 connection.execute(
                     """INSERT INTO analysis_revisions
-                       (id, analysis_id, revision, summary, transcript, audio_events,
+                       (id, analysis_id, revision, summary, structured_result, transcript, audio_events,
                         warnings, review_status, source, feedback_id, created_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'legacy_current', NULL, ?)""",
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'legacy_current', NULL, ?)""",
                     (str(uuid.uuid4()), analysis["id"], analysis["revision"],
-                     analysis["summary"], analysis["transcript"], analysis["audio_events"],
-                     analysis["warnings"], analysis["review_status"], analysis["created_at"]),
+                     analysis["summary"], analysis["structured_result"], analysis["transcript"],
+                     analysis["audio_events"], analysis["warnings"], analysis["review_status"], analysis["created_at"]),
                 )
         # Backfill review state for confirmations recorded before analyses
         # gained their own review_status column.
@@ -820,20 +877,69 @@ def process_question(job_id: str, question_id: str, payload_json: str) -> None:
                 payload = payload.model_copy(update={"conversation_id": question_row["conversation_id"]})
         complete_question(payload, question_id=question_id)
         check_cancellation(job_id)
+        progress_json, finished_at = _terminal_progress(job_id, processed_units=1, total_units=1, terminal_stage="completed")
         with db() as connection:
-            connection.execute("UPDATE jobs SET status = 'completed', stage = 'completed', progress = ?, finished_at = ?, updated_at = ? WHERE id = ?", (json.dumps({"processed_units": 1, "total_units": 1}), now(), now(), job_id))
+            connection.execute("UPDATE jobs SET status = 'completed', stage = 'completed', progress = ?, finished_at = ?, updated_at = ? WHERE id = ?", (progress_json, finished_at, finished_at, job_id))
     except JobCancelled:
+        progress_json, finished_at = _terminal_progress(job_id, processed_units=0, total_units=1, terminal_stage="cancelled")
         with db() as connection:
-            connection.execute("UPDATE jobs SET status = 'cancelled', stage = 'cancelled', finished_at = ?, updated_at = ? WHERE id = ?", (now(), now(), job_id))
+            connection.execute("UPDATE jobs SET status = 'cancelled', stage = 'cancelled', progress = ?, finished_at = ?, updated_at = ? WHERE id = ?", (progress_json, finished_at, finished_at, job_id))
             connection.execute("UPDATE questions SET status = 'cancelled', updated_at = ? WHERE id = ?", (now(), question_id))
     except Exception as exc:
         message = str(exc)
+        progress_json, finished_at = _terminal_progress(job_id, processed_units=0, total_units=1, terminal_stage="failed")
         with db() as connection:
-            connection.execute("UPDATE jobs SET status = 'failed', stage = 'failed', error = ?, finished_at = ?, updated_at = ? WHERE id = ?", (message, now(), now(), job_id))
+            connection.execute("UPDATE jobs SET status = 'failed', stage = 'failed', progress = ?, error = ?, finished_at = ?, updated_at = ? WHERE id = ?", (progress_json, message, finished_at, finished_at, job_id))
             connection.execute("UPDATE questions SET status = 'failed', updated_at = ? WHERE id = ?", (now(), question_id))
 
 
+def process_index_update(job_id: str, payload_json: str) -> None:
+    """Refresh one searchable item without blocking the request that changed it."""
+    timestamp = now()
+    try:
+        payload = json.loads(payload_json or "{}")
+        target_type = str(payload.get("target_type", ""))
+        target_id = str(payload.get("target_id", ""))
+        if target_type not in {"analysis", "knowledge"} or not target_id:
+            raise ValueError("Некорректная цель задания индексации.")
+        with db() as connection:
+            connection.execute(
+                "UPDATE jobs SET status = 'running', stage = 'indexing', started_at = COALESCE(started_at, ?), updated_at = ?, progress = ? WHERE id = ? AND status = 'queued'",
+                (timestamp, timestamp, json.dumps({"processed_units": 0, "total_units": 1}), job_id),
+            )
+        if target_type == "analysis":
+            indexed = reindex_analysis(target_id)
+            if not indexed and model_config().get("enable_embeddings"):
+                raise RuntimeError("Индексация анализа не выполнена: embedding-модель недоступна.")
+        else:
+            with db() as connection:
+                row = connection.execute("SELECT text, active FROM knowledge_items WHERE id = ?", (target_id,)).fetchone()
+            if not row:
+                raise ValueError("Знание не найдено.")
+            if row["active"]:
+                indexed = store_knowledge_embedding(target_id, row["text"])
+                if not indexed and model_config().get("enable_embeddings"):
+                    raise RuntimeError("Индексация знания не выполнена: embedding-модель недоступна.")
+            else:
+                with db() as connection:
+                    connection.execute("DELETE FROM knowledge_embeddings WHERE knowledge_id = ?", (target_id,))
+                    connection.execute("DELETE FROM search_chunks WHERE knowledge_id = ?", (target_id,))
+        timestamp = now()
+        progress_json, finished_at = _terminal_progress(job_id, processed_units=1, total_units=1, terminal_stage="completed")
+        with db() as connection:
+            connection.execute(
+                "UPDATE jobs SET status = 'completed', stage = 'completed', progress = ?, finished_at = ?, updated_at = ? WHERE id = ?",
+                (progress_json, finished_at, finished_at, job_id),
+            )
+    except Exception as exc:
+        progress_json, finished_at = _terminal_progress(job_id, processed_units=0, total_units=1, terminal_stage="failed")
+        with db() as connection:
+            connection.execute("UPDATE jobs SET status = 'failed', stage = 'failed', progress = ?, error = ?, finished_at = ?, updated_at = ? WHERE id = ?", (progress_json, str(exc)[:2000], finished_at, finished_at, job_id))
+
+
 def worker_loop() -> None:
+    global WORKER_STARTED
+    WORKER_STARTED = True
     while True:
         with db() as connection:
             row = connection.execute(
@@ -845,6 +951,8 @@ def worker_loop() -> None:
         if row:
             if row["type"] == "question":
                 process_question(row["job_id"], row["question_id"], row["payload_json"])
+            elif row["type"] == "index_update":
+                process_index_update(row["job_id"], row["payload_json"])
             elif row["analysis_id"]:
                 process_asset(row["job_id"], row["analysis_id"], row["asset_id"])
         else:
@@ -1070,6 +1178,8 @@ def inspect_media(path: Path, media_type: str) -> dict[str, Any]:
             warnings.append(f"Аудиокодек {audio_codec} отличается от рекомендуемого AAC.")
         if not audio:
             warnings.append("Аудиодорожка отсутствует.")
+    elif media_type in IMAGE_TYPES and width and height and width * height > MAX_IMAGE_PIXELS:
+        raise HTTPException(422, "Разрешение изображения не должно превышать 20 мегапикселей.")
     return {
         "duration_sec": duration, "width": width, "height": height,
         "video_codec": codec, "audio_codec": audio_codec,
@@ -1161,6 +1271,49 @@ def parse_visual_events(summary: str) -> list[dict[str, Any]]:
     return events
 
 
+def normalize_audio_events(events: Optional[list[dict[str, Any]]], settings: dict[str, Any], duration: Optional[float]) -> list[dict[str, Any]]:
+    """Keep only configured, time-local sound categories above the threshold."""
+    if not isinstance(events, list):
+        return []
+    allowed = {str(value).strip().lower() for value in settings.get("audio_event_categories", ["music", "laughter", "shout"])}
+    threshold = max(0.0, min(1.0, float(settings.get("audio_event_min_score", 0.05))))
+    result: list[dict[str, Any]] = []
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        label = str(event.get("label", "")).strip()
+        normalized = label.lower()
+        if "music" in normalized or "musical" in normalized or "instrument" in normalized:
+            category = "music"
+        elif "laugh" in normalized:
+            category = "laughter"
+        elif "shout" in normalized or "scream" in normalized or "yell" in normalized:
+            category = "shout"
+        else:
+            continue
+        try:
+            score = float(event.get("score", 0.0))
+            start = float(event.get("start_sec"))
+            end = float(event.get("end_sec"))
+        except (TypeError, ValueError):
+            continue
+        if category not in allowed or score < threshold or end <= start:
+            continue
+        if duration is not None:
+            start = max(0.0, min(start, duration))
+            end = max(0.0, min(end, duration))
+        if end <= start:
+            continue
+        result.append({
+            "category": category,
+            "label": label,
+            "score": round(score, 4),
+            "start_sec": round(start, 2),
+            "end_sec": round(end, 2),
+        })
+    return sorted(result, key=lambda item: (item["start_sec"], item["end_sec"], item["label"]))[:100]
+
+
 class JobCancelled(Exception):
     """Internal signal for stopping work at a safe pipeline boundary."""
 
@@ -1176,22 +1329,102 @@ def check_cancellation(job_id: str) -> None:
         raise JobCancelled()
 
 
-def update_job(job_id: str, *, stage: str, processed_units: int, total_units: int = 1) -> None:
-    """Persist a small, user-visible progress checkpoint for the worker."""
+def _duration_ms(started_at: Optional[str], finished_at: str) -> Optional[int]:
+    if not started_at:
+        return None
+    try:
+        elapsed = (datetime.fromisoformat(finished_at) - datetime.fromisoformat(started_at)).total_seconds() * 1000
+    except (TypeError, ValueError):
+        return None
+    return max(0, round(elapsed))
+
+
+def _progress_payload(raw: Any) -> dict[str, Any]:
+    try:
+        value = json.loads(raw or "{}") if isinstance(raw, str) else raw
+    except (TypeError, json.JSONDecodeError):
+        value = {}
+    return value if isinstance(value, dict) else {}
+
+
+def _set_job_progress(job_id: str, *, stage: str, processed_units: Optional[int] = None,
+                      total_units: Optional[int] = None) -> None:
+    """Persist visible progress together with queue and per-stage timings."""
+    timestamp = now()
     with db() as connection:
+        row = connection.execute(
+            "SELECT stage, progress, created_at, started_at, status FROM jobs WHERE id = ?",
+            (job_id,),
+        ).fetchone()
+        if not row or row["status"] != "running":
+            return
+        progress = _progress_payload(row["progress"])
+        stages = progress.setdefault("stages", {})
+        previous_stage = row["stage"]
+        previous_started = progress.get("stage_started_at") or row["started_at"]
+        if previous_stage != stage and previous_stage not in {"queued", "completed", "failed", "cancelled"}:
+            previous = stages.setdefault(previous_stage, {})
+            previous.setdefault("started_at", previous_started)
+            previous["finished_at"] = timestamp
+            previous["duration_ms"] = _duration_ms(previous.get("started_at"), timestamp)
+            progress["stage_started_at"] = timestamp
+        elif not progress.get("stage_started_at"):
+            progress["stage_started_at"] = timestamp
+        if processed_units is not None:
+            progress["processed_units"] = processed_units
+        if total_units is not None:
+            progress["total_units"] = total_units
+        progress.setdefault("unit", "stage")
+        progress["last_heartbeat_at"] = timestamp
+        queue_wait = _duration_ms(row["created_at"], row["started_at"])
+        if queue_wait is not None:
+            progress["queue_wait_ms"] = queue_wait
         connection.execute(
             "UPDATE jobs SET stage = ?, progress = ?, updated_at = ? WHERE id = ? AND status = 'running'",
-            (stage, json.dumps({"processed_units": processed_units, "total_units": total_units}), now(), job_id),
+            (stage, json.dumps(progress, ensure_ascii=False), timestamp, job_id),
         )
+
+
+def _terminal_progress(job_id: str, *, processed_units: int, total_units: int,
+                       terminal_stage: str) -> tuple[str, str]:
+    """Close the active stage and return final progress JSON plus timestamp."""
+    timestamp = now()
+    with db() as connection:
+        row = connection.execute(
+            "SELECT stage, progress, created_at, started_at FROM jobs WHERE id = ?",
+            (job_id,),
+        ).fetchone()
+    progress = _progress_payload(row["progress"] if row else "{}")
+    stages = progress.setdefault("stages", {})
+    if row:
+        previous_stage = row["stage"]
+        if previous_stage not in {"queued", "completed", "failed", "cancelled"}:
+            previous = stages.setdefault(previous_stage, {})
+            previous.setdefault("started_at", progress.get("stage_started_at") or row["started_at"])
+            previous["finished_at"] = timestamp
+            previous["duration_ms"] = _duration_ms(previous.get("started_at"), timestamp)
+        queue_wait = _duration_ms(row["created_at"], row["started_at"])
+        if queue_wait is not None:
+            progress["queue_wait_ms"] = queue_wait
+    progress["processed_units"] = processed_units
+    progress["total_units"] = total_units
+    progress["unit"] = progress.get("unit", "stage")
+    progress["finished_at"] = timestamp
+    progress["last_heartbeat_at"] = timestamp
+    progress["terminal_stage"] = terminal_stage
+    progress.pop("stage_started_at", None)
+    return json.dumps(progress, ensure_ascii=False), timestamp
+
+
+def update_job(job_id: str, *, stage: str, processed_units: int, total_units: int = 1) -> None:
+    """Persist a small, user-visible progress checkpoint for the worker."""
+    _set_job_progress(job_id, stage=stage, processed_units=processed_units, total_units=total_units)
+    LOGGER.info("job_id=%s stage=%s progress=%s/%s", job_id, stage, processed_units, total_units)
 
 
 def model_heartbeat(job_id: str, stage: str) -> None:
     """Keep a long-running model job visibly alive without changing progress."""
-    with db() as connection:
-        connection.execute(
-            "UPDATE jobs SET updated_at = ?, stage = ? WHERE id = ? AND status = 'running'",
-            (now(), stage, job_id),
-        )
+    _set_job_progress(job_id, stage=stage)
 
 
 def process_asset(job_id: str, analysis_id: str, asset_id: str) -> None:
@@ -1224,8 +1457,21 @@ def process_asset(job_id: str, analysis_id: str, asset_id: str) -> None:
     summary = f"Материал «{title}» принят. Модельный анализ пока не подключён."
     transcript = ""
     transcript_segments: list[dict[str, Any]] = []
+    quote_segments: list[dict[str, Any]] = []
     audio_events: list[dict[str, Any]] = []
     visual_events: list[dict[str, Any]] = []
+    structured_result: dict[str, Any] = {
+        "schema_version": 1,
+        "parse_status": "unavailable",
+        "summary": "",
+        "observations": [],
+        "events": [],
+        "screen_text": [],
+        "topics": [],
+        "quotes": [],
+        "interpretations": [],
+        "warnings": [],
+    }
     warnings: list[str] = []
     try:
         check_cancellation(job_id)
@@ -1246,24 +1492,85 @@ def process_asset(job_id: str, analysis_id: str, asset_id: str) -> None:
             check_cancellation(job_id)
             visual_result = run_qwen_visual(video_path, job_id, profile_instructions, profile_categories, settings=settings, heartbeat=model_heartbeat, media_type=media_type)
             if visual_result is not None:
-                summary = visual_result
-                visual_events = parse_visual_events(visual_result)
+                parsed_visual_result = parse_qwen_visual_result(visual_result)
+                if parsed_visual_result is None:
+                    # Preserve the text for backwards-compatible display, but
+                    # never claim that it passed the structured contract.
+                    structured_result = {
+                        **structured_result,
+                        "parse_status": "invalid",
+                        "raw_text": visual_result[:20000],
+                    }
+                    summary = visual_result
+                    visual_events = parse_visual_events(visual_result)
+                    warnings.append("Qwen вернул свободный текст: структурированный результат не подтверждён схемой.")
+                else:
+                    structured_result = parsed_visual_result
+                    summary = parsed_visual_result["summary"] or visual_result
+                    for event in parsed_visual_result.get("events", []):
+                        label = str(event.get("label", "")).strip()
+                        start = event.get("start_sec")
+                        end = event.get("end_sec")
+                        if not label or start is None or end is None:
+                            continue
+                        visual_events.append({
+                            "start_sec": float(start),
+                            "end_sec": float(end),
+                            "label": label,
+                            "source_text": str(event.get("text") or label),
+                            "category": "visual",
+                            "evidence_kind": "visual",
+                        })
+                    for field, category, evidence_kind, label_key in (
+                        ("observations", "observation", "visual", "text"),
+                        ("screen_text", "screen_text", "visual", "text"),
+                        ("interpretations", "interpretation", "interpretation", "text"),
+                    ):
+                        for item in parsed_visual_result.get(field, []):
+                            label = str(item.get(label_key, "")).strip()
+                            if not label:
+                                continue
+                            start = item.get("start_sec")
+                            end = item.get("end_sec")
+                            if start is not None and end is not None:
+                                start, end = float(start), float(end)
+                            else:
+                                start, end = None, None
+                            visual_events.append({
+                                "start_sec": start,
+                                "end_sec": end,
+                                "label": label,
+                                "source_text": label,
+                                "category": category,
+                                "evidence_kind": evidence_kind,
+                                "certainty": item.get("certainty"),
+                                "basis": item.get("basis"),
+                            })
+                    for item in parsed_visual_result.get("quotes", []):
+                        text_value = str(item.get("text", "")).strip()
+                        if text_value:
+                            quote_segments.append({
+                                "text": text_value,
+                                "start_sec": item.get("start_sec"),
+                                "end_sec": item.get("end_sec"),
+                            })
             else:
                 warnings.append("Qwen не настроен или не смог завершить запуск MLX-VLM.")
             if media_type.startswith("video/"):
                 update_job(job_id, stage="audio_events", processed_units=3 + segment_count, total_units=total_units)
                 check_cancellation(job_id)
-                if settings.get("enable_audio_events", False):
-                    audio_events = run_yamnet_events(video_path, settings, job_id, heartbeat=model_heartbeat) or []
+                if not asset["has_audio"]:
+                    warnings.append("Аудиодорожка отсутствует: звуковой анализ не применялся.")
+                elif settings.get("enable_audio_events", False):
+                    raw_audio_events = run_yamnet_events(video_path, settings, job_id, heartbeat=model_heartbeat) or []
+                    audio_events = normalize_audio_events(raw_audio_events, settings, float(asset["duration_sec"] or 0))
                     if not audio_events:
-                        warnings.append("YAMNet не вернул звуковые события.")
+                        warnings.append("YAMNet не обнаружил настроенных звуковых событий выше порога.")
         update_job(job_id, stage="indexing", processed_units=4 + segment_count, total_units=total_units)
         check_cancellation(job_id)
-        embedding_text = f"{title}\n{summary}\n{transcript}".strip()
-        store_analysis_embedding(analysis_id, embedding_text)
         timestamp = now()
         with db() as connection:
-            connection.execute("DELETE FROM segments WHERE analysis_id = ? AND kind = 'transcript'", (analysis_id,))
+            connection.execute("DELETE FROM segments WHERE analysis_id = ? AND kind IN ('transcript', 'quote')", (analysis_id,))
             if transcript:
                 segment_rows = transcript_segments or [{"text": transcript, "start_sec": None, "end_sec": None}]
                 for segment in segment_rows:
@@ -1278,78 +1585,106 @@ def process_asset(job_id: str, analysis_id: str, asset_id: str) -> None:
                          str(settings.get("whisper_language", "ru")) if media_type.startswith("video/") else None,
                          timestamp, timestamp),
                     )
+            for quote in quote_segments:
+                connection.execute(
+                    """INSERT INTO segments
+                       (id, analysis_id, kind, start_sec, end_sec, text, language,
+                        speaker_id, evidence_kind, created_at, updated_at)
+                       VALUES (?, ?, 'quote', ?, ?, ?, ?, NULL, 'speech', ?, ?)""",
+                    (str(uuid.uuid4()), analysis_id, quote.get("start_sec"), quote.get("end_sec"),
+                     quote["text"], str(settings.get("whisper_language", "ru")), timestamp, timestamp),
+                )
             # Keep the classifier output in the structured events table as well
-            # as the backwards-compatible JSON field. YAMNet currently returns
-            # clip-level scores; precise intervals will be filled by the
-            # interval-aware adapter in the next processing step.
+            # as the backwards-compatible JSON field, including its interval,
+            # original label and applied score.
             connection.execute("DELETE FROM events WHERE analysis_id = ? AND evidence_kind = 'audio_event'", (analysis_id,))
             for event in audio_events:
                 connection.execute(
                     """INSERT INTO events
                        (id, analysis_id, category, label, start_sec, end_sec,
                         score, evidence_kind, details, created_at, updated_at)
-                       VALUES (?, ?, 'audio', ?, NULL, NULL, ?, 'audio_event', ?, ?, ?)""",
-                    (str(uuid.uuid4()), analysis_id, str(event.get("label", "unknown")),
-                     float(event.get("score", 0)), json.dumps(event, ensure_ascii=False), timestamp, timestamp),
+                       VALUES (?, ?, ?, ?, ?, ?, ?, 'audio_event', ?, ?, ?)""",
+                    (str(uuid.uuid4()), analysis_id, str(event.get("category", "audio")), str(event.get("label", "unknown")),
+                     event.get("start_sec"), event.get("end_sec"), float(event.get("score", 0)),
+                     json.dumps(event, ensure_ascii=False), timestamp, timestamp),
                 )
-            connection.execute("DELETE FROM events WHERE analysis_id = ? AND evidence_kind = 'visual'", (analysis_id,))
+            connection.execute("DELETE FROM events WHERE analysis_id = ? AND evidence_kind IN ('visual', 'interpretation')", (analysis_id,))
             for event in visual_events:
-                frame_rows = connection.execute(
-                    """SELECT id FROM frames WHERE analysis_id = ?
-                       ORDER BY ABS(timestamp_sec - ?) LIMIT 2""",
-                    (analysis_id, event["start_sec"]),
-                ).fetchall()
+                frame_rows = []
+                if event.get("start_sec") is not None:
+                    frame_rows = connection.execute(
+                        """SELECT id FROM frames WHERE analysis_id = ?
+                           ORDER BY ABS(timestamp_sec - ?) LIMIT 2""",
+                        (analysis_id, event["start_sec"]),
+                    ).fetchall()
                 details = {
                     "source_text": event["source_text"],
                     "frame_ids": [row["id"] for row in frame_rows],
                 }
+                if event.get("certainty"):
+                    details["certainty"] = event["certainty"]
+                if event.get("basis"):
+                    details["basis"] = event["basis"]
                 connection.execute(
                     """INSERT INTO events
                        (id, analysis_id, category, label, start_sec, end_sec,
                         score, evidence_kind, details, created_at, updated_at)
-                       VALUES (?, ?, 'visual', ?, ?, ?, NULL, 'visual', ?, ?, ?)""",
-                    (str(uuid.uuid4()), analysis_id, event["label"], event["start_sec"],
-                     event["end_sec"], json.dumps(details, ensure_ascii=False), timestamp, timestamp),
+                       VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)""",
+                    (str(uuid.uuid4()), analysis_id, event.get("category", "visual"), event["label"],
+                     event.get("start_sec"), event.get("end_sec"), event.get("evidence_kind", "visual"),
+                     json.dumps(details, ensure_ascii=False), timestamp, timestamp),
                 )
             connection.execute(
-                "UPDATE analyses SET status = 'completed', transcript = ?, summary = ?, audio_events = ?, warnings = ?, updated_at = ? WHERE id = ?",
-                (transcript, summary, json.dumps(audio_events, ensure_ascii=False), json.dumps(warnings, ensure_ascii=False), timestamp, analysis_id),
+                "UPDATE analyses SET status = 'running', transcript = ?, summary = ?, structured_result = ?, audio_events = ?, warnings = ?, updated_at = ? WHERE id = ?",
+                (transcript, summary, json.dumps(structured_result, ensure_ascii=False),
+                 json.dumps(audio_events, ensure_ascii=False), json.dumps(warnings, ensure_ascii=False), timestamp, analysis_id),
             )
             connection.execute(
                 """INSERT INTO analysis_revisions
-                   (id, analysis_id, revision, summary, transcript, audio_events,
+                   (id, analysis_id, revision, summary, structured_result, transcript, audio_events,
                     warnings, review_status, source, feedback_id, created_at)
-                   VALUES (?, ?, 1, ?, ?, ?, ?, 'unreviewed', 'model', NULL, ?)""",
-                (str(uuid.uuid4()), analysis_id, summary, transcript,
+                   VALUES (?, ?, 1, ?, ?, ?, ?, ?, 'unreviewed', 'model', NULL, ?)""",
+                (str(uuid.uuid4()), analysis_id, summary, json.dumps(structured_result, ensure_ascii=False), transcript,
                  json.dumps(audio_events, ensure_ascii=False),
                  json.dumps(warnings, ensure_ascii=False), timestamp),
             )
+        # Index the complete persisted representation, including transcript
+        # segments, visual events and audio labels created above.
+        indexed = reindex_analysis(analysis_id)
+        if not indexed and processing_settings.get("enable_embeddings"):
+            raise RuntimeError("Индексация анализа не выполнена: embedding-модель недоступна.")
+        completion_timestamp = now()
+        progress_json, finished_at = _terminal_progress(job_id, processed_units=total_units, total_units=total_units, terminal_stage="completed")
+        with db() as connection:
+            connection.execute("UPDATE analyses SET status = 'completed', updated_at = ? WHERE id = ?", (completion_timestamp, analysis_id))
             connection.execute("UPDATE assets SET status = 'ready' WHERE id = ?", (asset_id,))
             connection.execute(
                 "UPDATE jobs SET status = 'completed', stage = 'completed', progress = ?, finished_at = ?, updated_at = ? WHERE id = ?",
-                (json.dumps({"processed_units": total_units, "total_units": total_units}), timestamp, timestamp, job_id),
+                (progress_json, finished_at, finished_at, job_id),
             )
     except JobCancelled:
         timestamp = now()
+        progress_json, finished_at = _terminal_progress(job_id, processed_units=0, total_units=0, terminal_stage="cancelled")
         with db() as connection:
             connection.execute("UPDATE analyses SET status = 'cancelled', updated_at = ? WHERE id = ?", (timestamp, analysis_id))
             connection.execute("UPDATE assets SET status = 'ready' WHERE id = ?", (asset_id,))
-            connection.execute("UPDATE jobs SET status = 'cancelled', stage = 'cancelled', finished_at = ?, updated_at = ? WHERE id = ?", (timestamp, timestamp, job_id))
+            connection.execute("UPDATE jobs SET status = 'cancelled', stage = 'cancelled', progress = ?, finished_at = ?, updated_at = ? WHERE id = ?", (progress_json, finished_at, finished_at, job_id))
     except Exception as exc:
         timestamp = now()
         error = str(exc)[:2000]
+        progress_json, finished_at = _terminal_progress(job_id, processed_units=0, total_units=0, terminal_stage="failed")
         with db() as connection:
             connection.execute("UPDATE analyses SET status = 'failed', warnings = ?, updated_at = ? WHERE id = ?", (json.dumps([error], ensure_ascii=False), timestamp, analysis_id))
             connection.execute("UPDATE assets SET status = 'ready' WHERE id = ?", (asset_id,))
-            connection.execute("UPDATE jobs SET status = 'failed', stage = 'failed', error = ?, finished_at = ?, updated_at = ? WHERE id = ?", (error, timestamp, timestamp, job_id))
+            connection.execute("UPDATE jobs SET status = 'failed', stage = 'failed', progress = ?, error = ?, finished_at = ?, updated_at = ? WHERE id = ?", (progress_json, error, finished_at, finished_at, job_id))
 
 
 
 
-def store_analysis_embedding(analysis_id: str, text: str, settings: Optional[dict[str, Any]] = None) -> None:
+def store_analysis_embedding(analysis_id: str, text: str, settings: Optional[dict[str, Any]] = None) -> bool:
     vector = run_qwen_embedding(text, settings or model_config())
     if vector is None:
-        return
+        return False
     timestamp = now()
     with db() as connection:
         connection.execute("DELETE FROM search_chunks WHERE analysis_id = ?", (analysis_id,))
@@ -1365,9 +1700,10 @@ def store_analysis_embedding(analysis_id: str, text: str, settings: Optional[dic
             (str(uuid.uuid4()), analysis_id, text, analysis_id,
              json.dumps(vector, separators=(",", ":")), timestamp, timestamp),
         )
+    return True
 
 
-def reindex_analysis(analysis_id: str) -> None:
+def reindex_analysis(analysis_id: str) -> bool:
     """Rebuild the searchable representation from the current analysis version."""
     # Remove the previous representation first.  This prevents a corrected
     # result from remaining searchable if the embedding runtime is unavailable.
@@ -1375,22 +1711,62 @@ def reindex_analysis(analysis_id: str) -> None:
         connection.execute("DELETE FROM search_chunks WHERE analysis_id = ?", (analysis_id,))
     with db() as connection:
         row = connection.execute(
-            """SELECT analyses.summary, analyses.transcript, assets.title
+            """SELECT analyses.summary, analyses.structured_result, analyses.transcript,
+                      analyses.audio_events, assets.title
                FROM analyses JOIN assets ON assets.id = analyses.asset_id
                WHERE analyses.id = ?""",
             (analysis_id,),
         ).fetchone()
+        segments = connection.execute(
+            "SELECT start_sec, end_sec, text, evidence_kind FROM segments WHERE analysis_id = ? AND text <> '' AND review_status <> 'rejected' ORDER BY start_sec",
+            (analysis_id,),
+        ).fetchall()
+        events = connection.execute(
+            "SELECT category, label, start_sec, end_sec, score, evidence_kind, details FROM events WHERE analysis_id = ? AND review_status <> 'rejected' ORDER BY start_sec",
+            (analysis_id,),
+        ).fetchall()
     if not row:
-        return
-    text = f"{row['title']}\n{row['summary']}\n{row['transcript']}".strip()
-    store_analysis_embedding(analysis_id, text)
+        return False
+    parts = [row["title"] or "", row["summary"] or "", row["transcript"] or ""]
+    try:
+        structured = json.loads(row["structured_result"] or "{}")
+    except (TypeError, json.JSONDecodeError):
+        structured = {}
+    if isinstance(structured, dict) and structured.get("parse_status") == "valid":
+        for field, label in (("observations", "Наблюдение"), ("screen_text", "Текст на экране"),
+                             ("quotes", "Цитата"), ("interpretations", "Интерпретация")):
+            for item in structured.get(field, []):
+                if isinstance(item, dict):
+                    text_value = item.get("text") or item.get("label")
+                    if text_value:
+                        parts.append(f"{label}: {text_value}")
+        topics = structured.get("topics", [])
+        if isinstance(topics, list):
+            parts.extend(f"Тема: {topic}" for topic in topics if isinstance(topic, str) and topic.strip())
+    for segment in segments:
+        start = segment["start_sec"] if segment["start_sec"] is not None else "?"
+        end = segment["end_sec"] if segment["end_sec"] is not None else "?"
+        parts.append(f"Транскрипция {start}-{end} сек: {segment['text']}")
+    for event in events:
+        start = event["start_sec"] if event["start_sec"] is not None else "?"
+        end = event["end_sec"] if event["end_sec"] is not None else "?"
+        details = event["details"] or ""
+        parts.append(f"Событие {event['category']} {event['label']} {start}-{end} сек ({event['evidence_kind']}): {details}")
+    try:
+        audio_events = json.loads(row["audio_events"] or "[]")
+    except (TypeError, json.JSONDecodeError):
+        audio_events = []
+    if isinstance(audio_events, list):
+        parts.extend(f"Звуковое событие: {item.get('label', '')}" for item in audio_events if isinstance(item, dict))
+    text = "\n".join(part for part in parts if str(part).strip()).strip()
+    return store_analysis_embedding(analysis_id, text)
 
 
-def store_knowledge_embedding(knowledge_id: str, text: str, settings: Optional[dict[str, Any]] = None) -> None:
+def store_knowledge_embedding(knowledge_id: str, text: str, settings: Optional[dict[str, Any]] = None) -> bool:
     """Index one user fact/note for semantic and source-aware retrieval."""
     vector = run_qwen_embedding(text, settings or model_config())
     if vector is None:
-        return
+        return False
     timestamp = now()
     with db() as connection:
         connection.execute("DELETE FROM search_chunks WHERE knowledge_id = ?", (knowledge_id,))
@@ -1408,6 +1784,7 @@ def store_knowledge_embedding(knowledge_id: str, text: str, settings: Optional[d
             (str(uuid.uuid4()), knowledge_id, text, knowledge_id,
              json.dumps(vector, separators=(",", ":")), timestamp, timestamp),
         )
+    return True
 
 
 def cosine_similarity(left: list[float], right: list[float]) -> float:
@@ -1422,7 +1799,11 @@ def cosine_similarity(left: list[float], right: list[float]) -> float:
 def search_context(question: str, *, streamer_ids: Optional[list[str]] = None, asset_ids: Optional[list[str]] = None, recorded_from: Optional[str] = None, recorded_to: Optional[str] = None) -> list[sqlite3.Row]:
     terms = [term.lower() for term in re.findall(r"[\wА-Яа-яЁё-]{3,}", question)]
     with db() as connection:
-        conditions = ["analyses.status = 'completed'"]
+        conditions = [
+            "analyses.status = 'completed'",
+            "COALESCE(analyses.review_status, 'unreviewed') <> 'rejected'",
+            "analyses.id = (SELECT latest.id FROM analyses latest WHERE latest.asset_id = analyses.asset_id AND latest.status = 'completed' AND COALESCE(latest.review_status, 'unreviewed') <> 'rejected' ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1)",
+        ]
         params: list[Any] = []
         if streamer_ids:
             conditions.append("assets.streamer_id IN (" + ",".join("?" for _ in streamer_ids) + ")")
@@ -1445,6 +1826,23 @@ def search_context(question: str, *, streamer_ids: Optional[list[str]] = None, a
         embedding_rows = connection.execute(
             "SELECT analysis_id, vector FROM analysis_embeddings"
         ).fetchall()
+        artifact_text: dict[str, str] = {}
+        analysis_ids = [row["id"] for row in rows]
+        if analysis_ids:
+            placeholders = ",".join("?" for _ in analysis_ids)
+            artifact_rows = connection.execute(
+                f"""SELECT analysis_id, start_sec, end_sec, text AS value, kind
+                    FROM segments WHERE analysis_id IN ({placeholders}) AND text <> '' AND review_status <> 'rejected'
+                    UNION ALL
+                    SELECT analysis_id, start_sec, end_sec, label || ' ' || details AS value, category AS kind
+                    FROM events WHERE analysis_id IN ({placeholders}) AND review_status <> 'rejected'""",
+                (*analysis_ids, *analysis_ids),
+            ).fetchall()
+            for artifact in artifact_rows:
+                start = artifact["start_sec"] if artifact["start_sec"] is not None else "?"
+                end = artifact["end_sec"] if artifact["end_sec"] is not None else "?"
+                artifact_text.setdefault(artifact["analysis_id"], "")
+                artifact_text[artifact["analysis_id"]] += f" {artifact['kind']} {start}-{end} {artifact['value']}"
     query_vector = run_qwen_embedding(question, model_config())
     if query_vector and embedding_rows:
         vectors = {row["analysis_id"]: json.loads(row["vector"]) for row in embedding_rows}
@@ -1459,7 +1857,7 @@ def search_context(question: str, *, streamer_ids: Optional[list[str]] = None, a
         return rows[:5]
     scored = []
     for row in rows:
-        haystack = f"{row['title']} {row['summary']} {row['transcript']}".lower()
+        haystack = f"{row['title']} {row['summary']} {row['transcript']} {artifact_text.get(row['id'], '')}".lower()
         score = sum(haystack.count(term) for term in terms)
         if score:
             scored.append((score, row))
@@ -1512,9 +1910,9 @@ def collect_question_sources(matches: list[sqlite3.Row], knowledge_matches: list
         placeholders = ",".join("?" for _ in analysis_ids)
         with db() as connection:
             evidence_rows = connection.execute(
-                f"""SELECT id, analysis_id, 'transcript' AS kind, start_sec, end_sec,
+                f"""SELECT id, analysis_id, kind, start_sec, end_sec,
                            text AS excerpt, review_status, NULL AS details
-                    FROM segments WHERE analysis_id IN ({placeholders}) AND text <> ''
+                    FROM segments WHERE analysis_id IN ({placeholders}) AND text <> '' AND review_status <> 'rejected'
                     UNION ALL
                     SELECT id, analysis_id, evidence_kind AS kind, start_sec, end_sec,
                            label AS excerpt, review_status, details
@@ -1590,7 +1988,7 @@ def health() -> dict[str, str]:
 
 
 @app.get("/api/v1/ready", tags=["Общее"], summary="Проверить готовность компонентов")
-def ready() -> dict[str, Any]:
+def ready() -> JSONResponse:
     checks: dict[str, str] = {}
     try:
         with db() as connection:
@@ -1599,10 +1997,34 @@ def ready() -> dict[str, Any]:
     except sqlite3.Error:
         checks["database"] = "error"
     checks["storage"] = "ok" if UPLOAD_DIR.is_dir() and os.access(UPLOAD_DIR, os.W_OK) else "error"
+    checks["ffmpeg"] = "ok" if shutil.which("ffmpeg") else "not_configured"
+    checks["ffprobe"] = "ok" if shutil.which("ffprobe") else "not_configured"
     mlx_bin = os.environ.get("MLX_VLM_BIN", str(ROOT / ".venv-mlx" / "bin" / "mlx_vlm.generate"))
     checks["model_runtime"] = "ok" if Path(mlx_bin).exists() else "not_configured"
-    ready_status = all(value == "ok" for value in checks.values())
-    return {"status": "ready" if ready_status else "not_ready", "checks": checks}
+    checks["worker"] = "ok" if WORKER_STARTED else "starting"
+    settings = model_config()
+
+    def configured_path(value: Any, default: Path) -> Path:
+        candidate = Path(str(value or default))
+        return candidate if candidate.is_absolute() else ROOT / candidate
+
+    if settings.get("enable_transcription"):
+        checks["transcription"] = "ok" if configured_path(settings.get("whisper_bin"), ROOT / ".venv-mlx" / "bin" / "mlx_audio.stt.generate").exists() else "not_configured"
+    else:
+        checks["transcription"] = "disabled"
+    if settings.get("enable_embeddings"):
+        checks["embeddings"] = "ok" if configured_path(settings.get("embedding_python_bin"), ROOT / ".venv-mlx" / "bin" / "python").exists() else "not_configured"
+    else:
+        checks["embeddings"] = "disabled"
+    if settings.get("enable_audio_events"):
+        yamnet_python = configured_path(settings.get("yamnet_python_bin"), ROOT / ".venv-yamnet" / "bin" / "python")
+        yamnet_model = configured_path(settings.get("audio_events_model"), ROOT / "data" / "models" / "yamnet")
+        checks["audio_events"] = "ok" if yamnet_python.exists() and yamnet_model.exists() else "not_configured"
+    else:
+        checks["audio_events"] = "disabled"
+    ready_status = all(value in {"ok", "disabled"} for value in checks.values())
+    body = {"status": "ready" if ready_status else "not_ready", "checks": checks}
+    return JSONResponse(status_code=200 if ready_status else 503, content=body)
 
 
 def password_hash(password: str, salt: Optional[bytes] = None) -> str:
@@ -1650,7 +2072,9 @@ def require_admin(authorization: Optional[str]) -> dict[str, Any]:
 
 
 @app.post("/api/v1/auth/register", status_code=201, tags=["Авторизация"], summary="Создать пользователя")
-def register_user(payload: UserCreate) -> dict[str, Any]:
+def register_user(payload: UserCreate, authorization: Optional[str] = Header(None)) -> dict[str, Any]:
+    if payload.role == "admin":
+        require_admin(authorization)
     user_id = str(uuid.uuid4())
     timestamp = now()
     with db() as connection:
@@ -1670,6 +2094,8 @@ def create_token(payload: LoginCreate) -> dict[str, Any]:
         user = connection.execute("SELECT * FROM users WHERE username = ?", (payload.username,)).fetchone()
         if not user or not password_matches(payload.password, user["password_hash"]):
             raise HTTPException(401, "Неверное имя пользователя или пароль.")
+        if not user["access_enabled"]:
+            raise HTTPException(403, "Доступ пользователя отключён администратором.")
         raw_token = secrets.token_urlsafe(32)
         timestamp = now()
         connection.execute(
@@ -1697,31 +2123,58 @@ def revoke_token(authorization: Optional[str] = Header(None)) -> dict[str, str]:
 
 
 @app.get("/api/v1/admin/users", tags=["Администрирование"], summary="Список пользователей для администратора")
-def admin_users(authorization: Optional[str] = Header(None)) -> dict[str, Any]:
+def admin_users(limit: int = 20, cursor: Optional[str] = None, authorization: Optional[str] = Header(None)) -> dict[str, Any]:
     require_admin(authorization)
-    with db() as connection:
-        rows = connection.execute(
-            """SELECT users.id, users.username, users.role, users.access_enabled, users.created_at,
+    if not 1 <= limit <= 100:
+        raise HTTPException(422, "Параметр limit должен быть от 1 до 100.")
+    cursor_values = decode_list_cursor(cursor)
+    query = """SELECT users.id, users.username, users.role, users.access_enabled, users.created_at,
                       (SELECT COUNT(*) FROM api_tokens WHERE api_tokens.user_id = users.id AND api_tokens.revoked_at IS NULL) AS active_token_count
-               FROM users ORDER BY users.created_at"""
-        ).fetchall()
-    return {"items": [row_dict(row) for row in rows]}
+               FROM users"""
+    params: list[Any] = []
+    if cursor_values:
+        query += " WHERE (users.created_at > ? OR (users.created_at = ? AND users.id > ?))"
+        params.extend([cursor_values[0], cursor_values[0], cursor_values[1]])
+    query += " ORDER BY users.created_at ASC, users.id ASC LIMIT ?"
+    params.append(limit + 1)
+    with db() as connection:
+        rows = connection.execute(query, params).fetchall()
+    has_next = len(rows) > limit
+    rows = rows[:limit]
+    items = [row_dict(row) for row in rows]
+    next_cursor = encode_list_cursor(items[-1]["created_at"], items[-1]["id"]) if has_next and items else None
+    return {"items": items, "next_cursor": next_cursor}
 
 
 @app.get("/api/v1/admin/tokens", tags=["Администрирование"], summary="Список токенов для администратора")
-def admin_tokens(authorization: Optional[str] = Header(None)) -> dict[str, Any]:
+def admin_tokens(limit: int = 20, cursor: Optional[str] = None, authorization: Optional[str] = Header(None)) -> dict[str, Any]:
     require_admin(authorization)
+    if not 1 <= limit <= 100:
+        raise HTTPException(422, "Параметр limit должен быть от 1 до 100.")
+    cursor_values = decode_list_cursor(cursor)
+    cursor_sql = ""
+    cursor_params: list[Any] = []
+    if cursor_values:
+        cursor_sql = " WHERE (api_tokens.created_at < ? OR (api_tokens.created_at = ? AND api_tokens.id < ?))"
+        cursor_params.extend([cursor_values[0], cursor_values[0], cursor_values[1]])
     with db() as connection:
         rows = connection.execute(
             """SELECT api_tokens.id, api_tokens.user_id, users.username, users.role, api_tokens.token_prefix,
                       api_tokens.created_at, api_tokens.revoked_at, users.access_enabled,
                       (SELECT COUNT(*) FROM api_tokens active_tokens
                        WHERE active_tokens.user_id = api_tokens.user_id AND active_tokens.revoked_at IS NULL) AS active_token_count
-               FROM api_tokens JOIN users ON users.id = api_tokens.user_id
-               ORDER BY api_tokens.created_at DESC"""
+               FROM api_tokens JOIN users ON users.id = api_tokens.user_id""" + cursor_sql +
+            " ORDER BY api_tokens.created_at DESC, api_tokens.id DESC LIMIT ?",
+            (*cursor_params, limit + 1),
         ).fetchall()
     items = [row_dict(row) for row in rows]
-    return {"items": items, "active_count": sum(1 for item in items if not item["revoked_at"] and item["access_enabled"]), "revoked_count": sum(1 for item in items if item["revoked_at"])}
+    has_next = len(items) > limit
+    items = items[:limit]
+    with db() as connection:
+        active_count = connection.execute("SELECT COUNT(*) FROM api_tokens JOIN users ON users.id = api_tokens.user_id WHERE api_tokens.revoked_at IS NULL AND users.access_enabled = 1").fetchone()[0]
+        revoked_count = connection.execute("SELECT COUNT(*) FROM api_tokens WHERE revoked_at IS NOT NULL").fetchone()[0]
+    next_cursor = encode_list_cursor(items[-1]["created_at"], items[-1]["id"]) if has_next and items else None
+    return {"items": items, "next_cursor": next_cursor, "active_count": active_count, "revoked_count": revoked_count}
 
 
 @app.patch("/api/v1/admin/users/{user_id}/access", tags=["Администрирование"], summary="Изменить доступ пользователя")
@@ -1836,6 +2289,36 @@ def admin_backups(authorization: Optional[str] = Header(None)) -> dict[str, Any]
         stat = path.stat()
         items.append({"filename": path.name, "size_bytes": stat.st_size, "created_at": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat()})
     return {"items": items}
+
+
+@app.post("/api/v1/admin/backups/{filename}/verify", tags=["Администрирование"], summary="Проверить резервную копию")
+def verify_admin_backup(filename: str, authorization: Optional[str] = Header(None)) -> dict[str, Any]:
+    """Verify one archive without extracting or changing live application data."""
+    require_admin(authorization)
+    if not re.fullmatch(r"backup-\d{8}-\d{6}\.tar\.gz", filename):
+        raise HTTPException(422, "Недопустимое имя резервной копии.")
+    archive_path = (DATA_DIR / "backups" / filename).resolve()
+    backup_dir = (DATA_DIR / "backups").resolve()
+    if archive_path.parent != backup_dir or not archive_path.is_file():
+        raise HTTPException(404, "Резервная копия не найдена.")
+    script_path = ROOT / "scripts" / "backup.py"
+    try:
+        completed = subprocess.run(
+            [sys.executable, str(script_path), "verify", str(archive_path)],
+            cwd=ROOT, capture_output=True, text=True, timeout=600, check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise HTTPException(504, "Проверка резервной копии превысила лимит времени.") from exc
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "Проверка резервной копии не пройдена.").strip()
+        raise HTTPException(422, detail[-1000:])
+    stat = archive_path.stat()
+    return {
+        "status": "verified",
+        "filename": filename,
+        "size_bytes": stat.st_size,
+        "verified_at": now(),
+    }
 
 
 @app.post("/api/v1/streamers", status_code=201, tags=["Стримеры"], summary="Создать карточку стримера")
@@ -2006,9 +2489,11 @@ def update_profile(profile_id: str, payload: ProfileUpdate) -> dict[str, Any]:
     return result
 
 
-@app.post("/api/v1/knowledge", status_code=201, tags=["Знания"], summary="Добавить пользовательское знание")
+@app.post("/api/v1/knowledge", status_code=202, tags=["Знания"], summary="Добавить пользовательское знание")
 def create_knowledge(payload: KnowledgeCreate) -> dict[str, Any]:
+    ensure_queue_capacity()
     item_id = str(uuid.uuid4())
+    job_id = str(uuid.uuid4())
     timestamp = now()
     with db() as connection:
         if payload.streamer_id and not connection.execute("SELECT 1 FROM streamers WHERE id = ?", (payload.streamer_id,)).fetchone():
@@ -2028,8 +2513,12 @@ def create_knowledge(payload: KnowledgeCreate) -> dict[str, Any]:
             (str(uuid.uuid4()), item_id, payload.kind, payload.text, payload.source,
              payload.author_id, payload.valid_from, payload.valid_to, timestamp),
         )
-    store_knowledge_embedding(item_id, payload.text)
-    return {"id": item_id, **payload.model_dump(), "active": True, "revision": 1, "created_at": timestamp, "updated_at": timestamp}
+        connection.execute(
+            """INSERT INTO jobs (id, type, status, stage, progress, payload_json, attempt, created_at, updated_at)
+               VALUES (?, 'index_update', 'queued', 'queued', ?, ?, 1, ?, ?)""",
+            (job_id, json.dumps({"processed_units": 0, "total_units": 1}), json.dumps({"target_type": "knowledge", "target_id": item_id}), timestamp, timestamp),
+        )
+    return {"id": item_id, "job_id": job_id, "status": "queued", **payload.model_dump(), "active": True, "revision": 1, "created_at": timestamp, "updated_at": timestamp}
 
 
 @app.get("/api/v1/knowledge", tags=["Знания"], summary="Получить пользовательские знания")
@@ -2074,13 +2563,15 @@ def list_knowledge_revisions(item_id: str) -> list[dict[str, Any]]:
     return [row_dict(row) for row in rows]
 
 
-@app.patch("/api/v1/knowledge/{item_id}", tags=["Знания"], summary="Исправить пользовательское знание")
+@app.patch("/api/v1/knowledge/{item_id}", status_code=202, tags=["Знания"], summary="Исправить пользовательское знание")
 def update_knowledge(item_id: str, payload: KnowledgeUpdate) -> dict[str, Any]:
     timestamp = now()
+    job_id = str(uuid.uuid4())
     with db() as connection:
         row = connection.execute("SELECT * FROM knowledge_items WHERE id = ?", (item_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Знание не найдено.")
+        ensure_queue_capacity()
         if payload.expected_revision is not None and payload.expected_revision != row["revision"]:
             raise HTTPException(409, "REVISION_CONFLICT: знание уже изменилось.")
         text_value = payload.text if payload.text is not None else row["text"]
@@ -2104,8 +2595,15 @@ def update_knowledge(item_id: str, payload: KnowledgeUpdate) -> dict[str, Any]:
              active_value, revision, timestamp, item_id),
         )
         updated = connection.execute("SELECT * FROM knowledge_items WHERE id = ?", (item_id,)).fetchone()
-    store_knowledge_embedding(item_id, text_value)
-    return row_dict(updated)
+        connection.execute(
+            """INSERT INTO jobs (id, type, status, stage, progress, payload_json, attempt, created_at, updated_at)
+               VALUES (?, 'index_update', 'queued', 'queued', ?, ?, 1, ?, ?)""",
+            (job_id, json.dumps({"processed_units": 0, "total_units": 1}), json.dumps({"target_type": "knowledge", "target_id": item_id}), timestamp, timestamp),
+        )
+    result = row_dict(updated)
+    result["job_id"] = job_id
+    result["status"] = "queued"
+    return result
 
 
 @app.delete("/api/v1/knowledge/{item_id}", status_code=204, tags=["Знания"], summary="Исключить знание из поиска")
@@ -2139,10 +2637,8 @@ async def upload_asset(
     content_type = file.content_type or mimetypes.guess_type(file.filename or "")[0] or ""
     if content_type not in VIDEO_TYPES | IMAGE_TYPES:
         raise HTTPException(415, "Поддерживаются MP4, JPEG и PNG.")
-    request_hash = idempotency_hash({"filename": file.filename or "upload", "title": title or "", "streamer_id": streamer_id or "", "profile_id": profile_id or "", "source_url": source_url or "", "recorded_at": recorded_at or "", "content_type": content_type})
-    cached = cached_idempotent_response(idempotency_key, "/api/v1/assets", request_hash)
-    if cached is not None:
-        return cached
+    if content_type in VIDEO_TYPES and not streamer_id:
+        raise HTTPException(422, "Для видео нужно указать streamer_id.")
     limit = MAX_IMAGE_BYTES if content_type in IMAGE_TYPES else MAX_VIDEO_BYTES
     asset_id = str(uuid.uuid4())
     destination = UPLOAD_DIR / f"{asset_id}_{safe_name(file.filename or 'upload')}"
@@ -2156,6 +2652,25 @@ async def upload_asset(
                 raise HTTPException(413, "Файл превышает допустимый размер.")
             digest.update(chunk)
             output.write(chunk)
+    request_hash = idempotency_hash({
+        "filename": file.filename or "upload",
+        "title": title or "",
+        "streamer_id": streamer_id or "",
+        "profile_id": profile_id or "",
+        "source_url": source_url or "",
+        "recorded_at": recorded_at or "",
+        "content_type": content_type,
+        "size_bytes": size,
+        "sha256": digest.hexdigest(),
+    })
+    try:
+        cached = cached_idempotent_response(idempotency_key, "/api/v1/assets", request_hash)
+    except HTTPException:
+        destination.unlink(missing_ok=True)
+        raise
+    if cached is not None:
+        destination.unlink(missing_ok=True)
+        return cached
     try:
         media_info = inspect_media(destination, content_type)
     except HTTPException:
@@ -2251,13 +2766,59 @@ def get_asset(asset_id: str) -> dict[str, Any]:
     return item
 
 
+def ranged_file_response(path: Path, media_type: str, request: Request, filename: Optional[str] = None) -> Response:
+    """Serve a file with the byte-range semantics required by video players."""
+    size = path.stat().st_size
+    range_header = request.headers.get("range")
+    headers = {"Accept-Ranges": "bytes"}
+    if not range_header:
+        return FileResponse(path, media_type=media_type, headers=headers, filename=filename)
+    if not range_header.startswith("bytes=") or "," in range_header:
+        return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
+    value = range_header[6:].strip()
+    try:
+        start_text, end_text = value.split("-", 1)
+        if start_text:
+            start = int(start_text)
+            end = int(end_text) if end_text else size - 1
+        else:
+            suffix_length = int(end_text)
+            if suffix_length <= 0:
+                raise ValueError
+            start = max(0, size - suffix_length)
+            end = size - 1
+        if start < 0 or start >= size or end < start:
+            raise ValueError
+        end = min(end, size - 1)
+    except (TypeError, ValueError):
+        return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
+
+    length = end - start + 1
+
+    def content():
+        with path.open("rb") as stream:
+            stream.seek(start)
+            remaining = length
+            while remaining:
+                chunk = stream.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+
+    headers.update({"Content-Range": f"bytes {start}-{end}/{size}", "Content-Length": str(length)})
+    if filename:
+        headers["Content-Disposition"] = f'inline; filename="{safe_name(filename)}"'
+    return StreamingResponse(content(), status_code=206, media_type=media_type, headers=headers)
+
+
 @app.get("/api/v1/assets/{asset_id}/content", tags=["Материалы"], summary="Открыть исходный материал")
-def asset_content(asset_id: str) -> FileResponse:
+def asset_content(asset_id: str, request: Request) -> Response:
     with db() as connection:
         row = connection.execute("SELECT path, filename, media_type FROM assets WHERE id = ?", (asset_id,)).fetchone()
     if not row or not Path(row["path"]).is_file():
         raise HTTPException(404, "Файл материала не найден.")
-    return FileResponse(row["path"], media_type=row["media_type"])
+    return ranged_file_response(Path(row["path"]), row["media_type"], request, row["filename"])
 
 
 @app.delete("/api/v1/assets/{asset_id}", status_code=204, tags=["Материалы"], summary="Удалить материал и его результаты")
@@ -2268,6 +2829,36 @@ def delete_asset(asset_id: str) -> Response:
             raise HTTPException(404, "Материал не найден.")
         analyses = connection.execute("SELECT id FROM analyses WHERE asset_id = ?", (asset_id,)).fetchall()
         analysis_ids = [row["id"] for row in analyses]
+        # Preserve answer traceability: old chat answers stay in history, but
+        # sources that point to the deleted material are explicitly marked as
+        # unavailable instead of silently looking valid.
+        questions = connection.execute("SELECT id, sources, warnings FROM questions WHERE sources <> '[]'").fetchall()
+        for question in questions:
+            try:
+                sources = json.loads(question["sources"] or "[]")
+            except (TypeError, json.JSONDecodeError):
+                sources = []
+            if not isinstance(sources, list):
+                continue
+            changed = False
+            for source in sources:
+                if isinstance(source, dict) and source.get("asset_id") == asset_id and not source.get("deleted"):
+                    source["deleted"] = True
+                    source["deleted_reason"] = "Материал удалён."
+                    changed = True
+            if changed:
+                try:
+                    warnings = json.loads(question["warnings"] or "[]")
+                except (TypeError, json.JSONDecodeError):
+                    warnings = []
+                if not isinstance(warnings, list):
+                    warnings = []
+                if "Источник ответа удалён вместе с материалом." not in warnings:
+                    warnings.append("Источник ответа удалён вместе с материалом.")
+                connection.execute(
+                    "UPDATE questions SET sources = ?, warnings = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(sources, ensure_ascii=False), json.dumps(warnings, ensure_ascii=False), now(), question["id"]),
+                )
         if analysis_ids:
             placeholders = ",".join("?" for _ in analysis_ids)
             connection.execute(f"DELETE FROM feedback WHERE target_id IN ({placeholders})", analysis_ids)
@@ -2335,8 +2926,8 @@ def job_payload(row: sqlite3.Row) -> dict[str, Any]:
 def list_jobs(status: Optional[str] = None, job_type: Optional[str] = Query(None, alias="type"), limit: int = 20, cursor: Optional[str] = None) -> dict[str, Any]:
     if not 1 <= limit <= 100:
         raise HTTPException(422, "Параметр limit должен быть от 1 до 100.")
-    if job_type and job_type not in {"analysis", "question"}:
-        raise HTTPException(422, "Параметр type должен быть analysis или question.")
+    if job_type and job_type not in {"analysis", "question", "index_update"}:
+        raise HTTPException(422, "Параметр type должен быть analysis, question или index_update.")
     query = """SELECT jobs.*, assets.title, assets.filename, analyses.asset_id,
                       analyses.review_status, questions.question
                FROM jobs LEFT JOIN analyses ON analyses.id = jobs.analysis_id
@@ -2416,7 +3007,7 @@ def retry_job(job_id: str) -> dict[str, Any]:
             raise HTTPException(409, "Повторить можно только ошибочное или отменённое задание.")
         if row["analysis_id"]:
             connection.execute(
-                "UPDATE analyses SET status = 'queued', summary = '', warnings = '[]', updated_at = ? WHERE id = ?",
+                "UPDATE analyses SET status = 'queued', summary = '', structured_result = '{}', warnings = '[]', updated_at = ? WHERE id = ?",
                 (timestamp, row["analysis_id"]),
             )
         elif row["question_id"]:
@@ -2424,7 +3015,7 @@ def retry_job(job_id: str) -> dict[str, Any]:
                 "UPDATE questions SET status = 'queued', answer = NULL, updated_at = ? WHERE id = ?",
                 (timestamp, row["question_id"]),
             )
-        else:
+        elif row["type"] != "index_update":
             raise HTTPException(422, "У этого задания нет связанного ресурса.")
         connection.execute(
             """INSERT INTO jobs
@@ -2498,6 +3089,10 @@ def get_analysis(analysis_id: str) -> dict[str, Any]:
     result = row_dict(row)
     result["warnings"] = json.loads(result["warnings"])
     result["audio_events"] = json.loads(result.get("audio_events") or "[]")
+    try:
+        result["structured_result"] = json.loads(result.get("structured_result") or "{}")
+    except (TypeError, json.JSONDecodeError):
+        result["structured_result"] = {"schema_version": 1, "parse_status": "invalid"}
     result["job_progress"] = json.loads(result["job_progress"] or "{}")
     try:
         result["processing_config"] = json.loads(result.get("processing_config") or "{}")
@@ -2518,11 +3113,11 @@ def list_analysis_revisions(analysis_id: str) -> dict[str, Any]:
     items = []
     for row in rows:
         item = row_dict(row)
-        for field in ("audio_events", "warnings"):
+        for field in ("audio_events", "warnings", "structured_result"):
             try:
-                item[field] = json.loads(item[field] or "[]")
+                item[field] = json.loads(item[field] or ("{}" if field == "structured_result" else "[]"))
             except (TypeError, json.JSONDecodeError):
-                item[field] = []
+                item[field] = {} if field == "structured_result" else []
         items.append(item)
     return {"items": items, "current_revision": items[0]["revision"] if items else None}
 
@@ -2539,7 +3134,7 @@ def restore_analysis_revision(analysis_id: str, revision: int) -> dict[str, Any]
         if not analysis:
             raise HTTPException(404, "Анализ не найден.")
         source = connection.execute(
-            "SELECT summary, transcript, audio_events, warnings FROM analysis_revisions WHERE analysis_id = ? AND revision = ?",
+            "SELECT summary, structured_result, transcript, audio_events, warnings FROM analysis_revisions WHERE analysis_id = ? AND revision = ?",
             (analysis_id, revision),
         ).fetchone()
         if not source:
@@ -2547,18 +3142,18 @@ def restore_analysis_revision(analysis_id: str, revision: int) -> dict[str, Any]
         next_revision = int(analysis["revision"] or 1) + 1
         connection.execute(
             """UPDATE analyses
-               SET summary = ?, transcript = ?, audio_events = ?, warnings = ?,
+               SET summary = ?, structured_result = ?, transcript = ?, audio_events = ?, warnings = ?,
                    review_status = 'corrected', revision = ?, updated_at = ?
                WHERE id = ?""",
-            (source["summary"], source["transcript"], source["audio_events"],
-             source["warnings"], next_revision, timestamp, analysis_id),
+            (source["summary"], source["structured_result"], source["transcript"],
+             source["audio_events"], source["warnings"], next_revision, timestamp, analysis_id),
         )
         connection.execute(
             """INSERT INTO analysis_revisions
-               (id, analysis_id, revision, summary, transcript, audio_events,
+               (id, analysis_id, revision, summary, structured_result, transcript, audio_events,
                 warnings, review_status, source, feedback_id, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, 'corrected', 'restore', NULL, ?)""",
-            (str(uuid.uuid4()), analysis_id, next_revision, source["summary"],
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'corrected', 'restore', NULL, ?)""",
+            (str(uuid.uuid4()), analysis_id, next_revision, source["summary"], source["structured_result"],
              source["transcript"], source["audio_events"], source["warnings"], timestamp),
         )
         current = connection.execute(
@@ -2906,14 +3501,26 @@ def list_conversations(limit: int = 20, cursor: Optional[str] = None) -> dict[st
 
 
 @app.get("/api/v1/conversations/{conversation_id}", tags=["Вопросы"], summary="Получить сообщения диалога")
-def get_conversation(conversation_id: str) -> dict[str, Any]:
+def get_conversation(conversation_id: str, limit: int = 20, cursor: Optional[str] = None) -> dict[str, Any]:
+    if not 1 <= limit <= 100:
+        raise HTTPException(422, "Параметр limit должен быть от 1 до 100.")
+    cursor_values = decode_list_cursor(cursor)
     with db() as connection:
         conversation = connection.execute("SELECT * FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
         if not conversation:
             raise HTTPException(404, "Диалог не найден.")
-        questions = connection.execute("SELECT * FROM questions WHERE conversation_id = ? ORDER BY created_at", (conversation_id,)).fetchall()
+        query = "SELECT * FROM questions WHERE conversation_id = ?"
+        params: list[Any] = [conversation_id]
+        if cursor_values:
+            query += " AND (created_at > ? OR (created_at = ? AND id > ?))"
+            params.extend([cursor_values[0], cursor_values[0], cursor_values[1]])
+        query += " ORDER BY created_at ASC, id ASC LIMIT ?"
+        params.append(limit + 1)
+        questions = connection.execute(query, params).fetchall()
     result = row_dict(conversation)
     result["questions"] = []
+    has_next = len(questions) > limit
+    questions = questions[:limit]
     for row in questions:
         item = row_dict(row)
         item["source_ids"] = json.loads(item["source_ids"] or "[]")
@@ -2922,6 +3529,7 @@ def get_conversation(conversation_id: str) -> dict[str, Any]:
         item["insufficient_evidence"] = bool(item.get("insufficient_evidence"))
         item["warnings"] = json.loads(item.get("warnings") or "[]")
         result["questions"].append(item)
+    result["next_cursor"] = encode_list_cursor(result["questions"][-1]["created_at"], result["questions"][-1]["id"]) if has_next and result["questions"] else None
     return result
 
 
@@ -3021,6 +3629,9 @@ def create_feedback(payload: FeedbackCreate) -> dict[str, Any]:
     feedback_id = str(uuid.uuid4())
     timestamp = now()
     reindex_id: Optional[str] = None
+    index_job_id: Optional[str] = None
+    if payload.action in {"correct", "reject"} and payload.target_type in {"analysis", "segment", "event"}:
+        ensure_queue_capacity()
     with db() as connection:
         target_queries = {
             "analysis": "SELECT * FROM analyses WHERE id = ?",
@@ -3037,21 +3648,37 @@ def create_feedback(payload: FeedbackCreate) -> dict[str, Any]:
         if payload.action == "correct" and payload.corrected_value is None:
             raise HTTPException(422, "Для исправления нужно передать corrected_value.")
         next_revision = current_revision + 1 if payload.action == "correct" else current_revision
+        if payload.target_type == "analysis" and payload.action == "reject":
+            reindex_id = payload.target_id
+        elif payload.target_type in {"segment", "event"} and payload.action in {"correct", "reject"}:
+            reindex_id = target["analysis_id"]
         if payload.action == "correct":
             value = payload.corrected_value
             if payload.target_type == "analysis":
                 summary = value.get("summary", "") if isinstance(value, dict) else str(value)
-                connection.execute("UPDATE analyses SET summary = ?, review_status = 'corrected', revision = ?, updated_at = ? WHERE id = ?", (summary, next_revision, timestamp, payload.target_id))
                 current = connection.execute(
-                    "SELECT transcript, audio_events, warnings FROM analyses WHERE id = ?",
+                    "SELECT structured_result, transcript, audio_events, warnings FROM analyses WHERE id = ?",
                     (payload.target_id,),
                 ).fetchone()
+                structured_value = value.get("structured_result") if isinstance(value, dict) else None
+                if isinstance(structured_value, dict):
+                    structured_json = json.dumps(structured_value, ensure_ascii=False)
+                else:
+                    try:
+                        current_structured = json.loads(current["structured_result"] or "{}")
+                    except (TypeError, json.JSONDecodeError):
+                        current_structured = {}
+                    if not isinstance(current_structured, dict):
+                        current_structured = {}
+                    current_structured.update({"summary": summary, "parse_status": "user_corrected", "schema_version": 1})
+                    structured_json = json.dumps(current_structured, ensure_ascii=False)
+                connection.execute("UPDATE analyses SET summary = ?, structured_result = ?, review_status = 'corrected', revision = ?, updated_at = ? WHERE id = ?", (summary, structured_json, next_revision, timestamp, payload.target_id))
                 connection.execute(
                     """INSERT INTO analysis_revisions
-                       (id, analysis_id, revision, summary, transcript, audio_events,
+                       (id, analysis_id, revision, summary, structured_result, transcript, audio_events,
                         warnings, review_status, source, feedback_id, created_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, 'corrected', 'feedback', ?, ?)""",
-                    (str(uuid.uuid4()), payload.target_id, next_revision, summary,
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'corrected', 'feedback', ?, ?)""",
+                    (str(uuid.uuid4()), payload.target_id, next_revision, summary, structured_json,
                      current["transcript"], current["audio_events"], current["warnings"],
                      feedback_id, timestamp),
                 )
@@ -3084,10 +3711,17 @@ def create_feedback(payload: FeedbackCreate) -> dict[str, Any]:
              json.dumps(payload.corrected_value, ensure_ascii=False) if payload.corrected_value is not None else None,
              payload.comment, timestamp),
         )
-    if reindex_id:
-        # Keep semantic search aligned with the corrected analysis revision.
-        reindex_analysis(reindex_id)
-    return {"id": feedback_id, **payload.model_dump(), "revision": next_revision, "status": "completed", "created_at": timestamp}
+        if reindex_id:
+            index_job_id = str(uuid.uuid4())
+            connection.execute(
+                """INSERT INTO jobs (id, type, status, stage, progress, payload_json, attempt, created_at, updated_at)
+                   VALUES (?, 'index_update', 'queued', 'queued', ?, ?, 1, ?, ?)""",
+                (index_job_id, json.dumps({"processed_units": 0, "total_units": 1}), json.dumps({"target_type": "analysis", "target_id": reindex_id}), timestamp, timestamp),
+            )
+    response = {"id": feedback_id, **payload.model_dump(), "revision": next_revision, "status": "queued" if index_job_id else "completed", "created_at": timestamp}
+    if index_job_id:
+        response["job_id"] = index_job_id
+    return response
 
 
 @app.get("/api/v1/feedback", tags=["Обратная связь"], summary="Получить историю обратной связи")

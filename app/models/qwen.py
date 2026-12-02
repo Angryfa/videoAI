@@ -6,11 +6,87 @@ import os
 import subprocess
 import tempfile
 import time
+import json
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 ROOT = Path(__file__).resolve().parents[2]
 Heartbeat = Callable[[str, str], None]
+
+
+def parse_qwen_visual_result(raw: str) -> Optional[dict[str, Any]]:
+    """Parse and normalize Qwen's visual JSON contract.
+
+    The model is asked for JSON, but MLX-VLM can still wrap it in a markdown
+    fence or add a short preamble.  We accept only a JSON object with a string
+    summary and arrays for the evidence fields; malformed/free-form output is
+    rejected instead of being presented as a validated structured result.
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    candidate = raw.strip()
+    if candidate.startswith("```"):
+        candidate = candidate[3:]
+        if candidate.lstrip().lower().startswith("json"):
+            candidate = candidate.lstrip()[4:]
+        if "```" in candidate:
+            candidate = candidate.split("```", 1)[0]
+    try:
+        value = json.loads(candidate.strip())
+    except (TypeError, json.JSONDecodeError):
+        # A small amount of surrounding prose is common despite the prompt.
+        # Only consider the first/last braces and still validate the result.
+        start, end = candidate.find("{"), candidate.rfind("}")
+        if start < 0 or end <= start:
+            return None
+        try:
+            value = json.loads(candidate[start:end + 1])
+        except (TypeError, json.JSONDecodeError):
+            return None
+    if not isinstance(value, dict) or not isinstance(value.get("summary"), str):
+        return None
+
+    normalized: dict[str, Any] = {
+        "schema_version": 1,
+        "parse_status": "valid",
+        "summary": value["summary"].strip(),
+        "observations": value.get("observations", []),
+        "events": value.get("events", []),
+        "screen_text": value.get("screen_text", []),
+        "topics": value.get("topics", []),
+        "quotes": value.get("quotes", []),
+        "interpretations": value.get("interpretations", []),
+        "warnings": value.get("warnings", []),
+    }
+    array_fields = ("observations", "events", "screen_text", "topics", "quotes", "interpretations", "warnings")
+    if any(not isinstance(normalized[field], list) for field in array_fields):
+        return None
+    if any(not isinstance(item, str) for item in normalized["topics"] + normalized["warnings"]):
+        return None
+    for field in ("observations", "events", "screen_text", "quotes", "interpretations"):
+        if any(not isinstance(item, dict) for item in normalized[field]):
+            return None
+    required_text_fields = {
+        "observations": "text",
+        "events": "label",
+        "screen_text": "text",
+        "quotes": "text",
+        "interpretations": "text",
+    }
+    for field, key in required_text_fields.items():
+        if any(not isinstance(item.get(key), str) or not item[key].strip() for item in normalized[field]):
+            return None
+    # Validate intervals and normalize numeric values so downstream event and
+    # frame linking never receives arbitrary model-generated types.
+    for field in ("observations", "events", "screen_text", "quotes"):
+        for item in normalized[field]:
+            for key in ("start_sec", "end_sec"):
+                if key in item and item[key] is not None and not isinstance(item[key], (int, float)):
+                    return None
+            if item.get("start_sec") is not None and item.get("end_sec") is not None:
+                if float(item["end_sec"]) <= float(item["start_sec"]):
+                    return None
+    return normalized
 
 
 def run_qwen_visual(
@@ -30,10 +106,21 @@ def run_qwen_visual(
         return None
     is_image = media_type.startswith("image/")
     prompt = (
-        ("Проанализируй изображение." if is_image else "Проанализируй видео.") + " Опиши только то, что действительно видно. "
-        "Особенно проверь последовательность жестов рукой: количество поднятых пальцев, "
-        "лайк и средний палец. Дай краткий ответ на русском языке с таймкодами, "
-        "если они доступны. Не делай выводов о личности или эмоциях человека."
+        ("Проанализируй изображение." if is_image else "Проанализируй видео.") +
+        " Опиши только то, что действительно видно. Особенно проверь последовательность "
+        "жестов рукой: количество поднятых пальцев, лайк и средний палец. Не делай выводов "
+        "о личности или эмоциях человека. Верни только один корректный JSON-объект без "
+        "markdown, пояснений и текста до или после JSON в следующем формате: "
+        '{"summary":"краткий вывод",'
+        '"observations":[{"start_sec":0,"end_sec":1,"text":"что видно",'
+        '"certainty":"clear","kind":"observation"}],'
+        '"events":[{"start_sec":0,"end_sec":1,"label":"событие",'
+        '"certainty":"clear","kind":"observation"}],'
+        '"screen_text":[{"start_sec":0,"end_sec":1,"text":"текст на экране"}],'
+        '"topics":[],"quotes":[{"start_sec":0,"end_sec":1,"text":"дословная речь"}],'
+        '"interpretations":[{"text":"интерпретация","basis":"наблюдение",'
+        '"certainty":"uncertain"}],"warnings":[]}. '
+        "Если поле неприменимо, используй пустой массив. Не выдумывай таймкоды, речь или текст."
     )
     if profile_instructions or profile_categories:
         prompt += "\n\nДополнительные правила выбранного профиля анализа:"
@@ -92,6 +179,7 @@ def run_qwen_visual(
         overlap = max(0.0, min(float(settings.get("segment_overlap_seconds", 2)), segment_seconds - 0.1))
         if duration > segment_seconds:
             outputs: list[str] = []
+            structured_outputs: list[dict[str, Any]] = []
             start = 0.0
             segment_number = 1
             while start < duration:
@@ -110,10 +198,28 @@ def run_qwen_visual(
                     result = run_once(segment_path, label)
                     if result:
                         outputs.append(f"Фрагмент {label}:\n{result}")
+                        parsed = parse_qwen_visual_result(result)
+                        if parsed is not None:
+                            structured_outputs.append(parsed)
                 finally:
                     Path(segment_path).unlink(missing_ok=True)
                 start += segment_seconds
                 segment_number += 1
+            if outputs and len(structured_outputs) == len(outputs):
+                merged: dict[str, Any] = {
+                    "schema_version": 1,
+                    "parse_status": "valid",
+                    "summary": "\n\n".join(item["summary"] for item in structured_outputs if item.get("summary")),
+                    "observations": [], "events": [], "screen_text": [], "topics": [],
+                    "quotes": [], "interpretations": [], "warnings": [],
+                }
+                for item in structured_outputs:
+                    for field in ("observations", "events", "screen_text", "quotes", "interpretations", "warnings"):
+                        merged[field].extend(item.get(field, []))
+                    for topic in item.get("topics", []):
+                        if topic not in merged["topics"]:
+                            merged["topics"].append(topic)
+                return json.dumps(merged, ensure_ascii=False)
             return "\n\n".join(outputs) or None
 
     return run_once(video_path)

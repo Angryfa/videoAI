@@ -96,6 +96,7 @@ body.design-v1-0 .job-file, body.design-v1-0 .job-meta { color: var(--color-grap
 body.design-v1-0 .job-status { flex: 0 0 auto; border: 1px solid var(--color-hairline); border-radius: 999px; padding: 5px 10px; font-size: 12px; }
 body.design-v1-0 .job-stage { display: block; margin-top: 6px; color: var(--color-graphite); line-height: 1.35; }
 body.design-v1-0 .job-review-status { display: block; margin-top: 4px; color: var(--color-success, #16803c); line-height: 1.35; }
+body.design-v1-0 .job-progress-detail { display: block; margin-top: 5px; color: var(--color-smoke); font-size: 11px; line-height: 1.3; }
 body.design-v1-0 .status-running { background: #f1f1f1; border-color: #000; }
 body.design-v1-0 .status-completed { background: #edf7ef; border-color: #8abf91; }
 body.design-v1-0 .status-failed { background: #fff2f2; border-color: #d88989; }

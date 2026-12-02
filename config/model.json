@@ -22,5 +22,7 @@
   "enable_audio_events": true,
   "audio_events_model": "data/models/yamnet",
   "yamnet_python_bin": ".venv-yamnet/bin/python",
-  "yamnet_timeout_seconds": 300
+  "yamnet_timeout_seconds": 300,
+  "audio_event_categories": ["music", "laughter", "shout"],
+  "audio_event_min_score": 0.05
 }

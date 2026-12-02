@@ -12,3 +12,4 @@ uploads/
 .DS_Store
 *.log
 ROADMAP.md
+docs/acceptance-checklist.md
