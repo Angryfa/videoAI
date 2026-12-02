@@ -17,7 +17,7 @@ def run_yamnet_events(video_path: str, settings: dict[str, Any], job_id: Optiona
     if not Path(python_bin).is_absolute(): python_bin = str(ROOT / python_bin)
     model_dir = Path(str(settings.get("audio_events_model") or (ROOT / "data" / "models" / "yamnet")))
     if not model_dir.is_absolute(): model_dir = ROOT / model_dir
-    worker = ROOT / "app" / "yamnet_worker.py"
+    worker = ROOT / "app" / "workers" / "yamnet_worker.py"
     if not Path(python_bin).exists() or not worker.exists() or not model_dir.exists(): return None
     audio_path = None
     try:

@@ -16,7 +16,7 @@ def run_qwen_embedding(text: str, settings: Optional[dict[str, Any]] = None) -> 
         return None
     python_bin = str(settings.get("embedding_python_bin") or (ROOT / ".venv-mlx" / "bin" / "python"))
     if not Path(python_bin).is_absolute(): python_bin = str(ROOT / python_bin)
-    worker = ROOT / "app" / "embedding_worker.py"
+    worker = ROOT / "app" / "workers" / "embedding_worker.py"
     if not Path(python_bin).exists() or not worker.exists(): return None
     model = str(settings.get("embedding_model") or "Qwen/Qwen3-Embedding-0.6B")
     try:
