@@ -6,7 +6,9 @@ import sqlite3
 import time
 import uuid
 import json
+import threading
 from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 
@@ -15,6 +17,15 @@ Processor = Callable[[str, str, str], None]
 AnalysisProcessor = Callable[[str, str, str], None]
 Clock = Callable[[], str]
 IdFactory = Callable[[], uuid.UUID]
+StartedCallback = Callable[[], None]
+
+
+def _parse_timestamp(value: str) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
 def recover_interrupted_jobs(
@@ -38,11 +49,12 @@ def recover_interrupted_jobs(
         status = row["status"] if row["status"] in {"completed", "failed", "cancelled"} else "queued"
         connection.execute(
             """INSERT INTO jobs
-               (id, type, analysis_id, status, stage, progress, attempt, created_at, finished_at, updated_at)
-               VALUES (?, 'analysis', ?, ?, ?, ?, 1, ?, ?, ?)""",
+               (id, type, analysis_id, dedupe_key, status, stage, progress, attempt, created_at, finished_at, updated_at)
+               VALUES (?, 'analysis', ?, ?, ?, ?, ?, 1, ?, ?, ?)""",
             (
                 str(id_factory()),
                 row["id"],
+                f"analysis:{row['id']}",
                 status,
                 status,
                 json.dumps({"processed_units": 1 if status == "completed" else 0, "total_units": 1}),
@@ -52,18 +64,126 @@ def recover_interrupted_jobs(
             ),
         )
 
+    now_value = _parse_timestamp(now_factory()) or datetime.now(timezone.utc)
+    stale_before = (now_value - timedelta(seconds=60)).isoformat()
     interrupted = connection.execute(
-        "SELECT id FROM analyses WHERE status = 'running' ORDER BY created_at"
+        """SELECT analyses.id FROM analyses
+           JOIN jobs ON jobs.analysis_id = analyses.id
+           WHERE analyses.status = 'running' AND jobs.status = 'running'
+             AND (jobs.updated_at IS NULL OR jobs.updated_at < ?)
+           ORDER BY analyses.created_at""",
+        (stale_before,),
     ).fetchall()
     connection.execute(
-        "UPDATE analyses SET status = 'queued', updated_at = ? WHERE status = 'running'",
-        (now_factory(),),
+        """UPDATE analyses SET status = 'queued', updated_at = ?
+           WHERE status = 'running'
+             AND EXISTS (
+                 SELECT 1 FROM jobs
+                 WHERE jobs.analysis_id = analyses.id AND jobs.status = 'running'
+                   AND (jobs.updated_at IS NULL OR jobs.updated_at < ?)
+             )""",
+        (now_value.isoformat(), stale_before),
     )
     connection.execute(
-        "UPDATE jobs SET status = 'queued', stage = 'queued', error = NULL, cancel_requested = 0, updated_at = ? WHERE status = 'running'",
-        (now_factory(),),
+        """UPDATE jobs SET status = 'queued', stage = 'queued', error = NULL,
+           cancel_requested = 0, updated_at = ?
+           WHERE status = 'running'
+             AND (updated_at IS NULL OR updated_at < ?)""",
+        (now_value.isoformat(), stale_before),
     )
     return [row["id"] for row in interrupted]
+
+
+def _acquire_worker_lease(
+    db_factory: DbFactory,
+    owner_id: str,
+    timestamp: str,
+    *,
+    stale_after_seconds: int = 30,
+) -> bool:
+    """Acquire the process-wide worker lease, or report that one is active."""
+    now_value = _parse_timestamp(timestamp) or datetime.now(timezone.utc)
+    with db_factory() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS worker_leases (
+                name TEXT PRIMARY KEY,
+                owner_id TEXT NOT NULL,
+                heartbeat_at TEXT NOT NULL
+            )"""
+        )
+        row = connection.execute(
+            "SELECT owner_id, heartbeat_at FROM worker_leases WHERE name = 'analysis-worker'"
+        ).fetchone()
+        if row and row["owner_id"] != owner_id:
+            heartbeat = _parse_timestamp(row["heartbeat_at"])
+            if heartbeat is not None and heartbeat >= (now_value - timedelta(seconds=stale_after_seconds)):
+                return False
+        if row:
+            connection.execute(
+                "UPDATE worker_leases SET owner_id = ?, heartbeat_at = ? WHERE name = 'analysis-worker'",
+                (owner_id, timestamp),
+            )
+        else:
+            connection.execute(
+                "INSERT INTO worker_leases (name, owner_id, heartbeat_at) VALUES ('analysis-worker', ?, ?)",
+                (owner_id, timestamp),
+            )
+    return True
+
+
+def _heartbeat_worker_lease(db_factory: DbFactory, owner_id: str, timestamp: str) -> bool:
+    with db_factory() as connection:
+        updated = connection.execute(
+            "UPDATE worker_leases SET heartbeat_at = ? WHERE name = 'analysis-worker' AND owner_id = ?",
+            (timestamp, owner_id),
+        )
+    return bool(updated.rowcount)
+
+
+def _release_worker_lease(db_factory: DbFactory, owner_id: str) -> None:
+    with db_factory() as connection:
+        connection.execute(
+            "DELETE FROM worker_leases WHERE name = 'analysis-worker' AND owner_id = ?",
+            (owner_id,),
+        )
+
+
+def _claim_next_job(
+    db_factory: DbFactory,
+    timestamp: str,
+) -> dict[str, Any] | None:
+    """Claim one queued job while holding SQLite's write lock."""
+    with db_factory() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            """SELECT jobs.id AS job_id, jobs.type, jobs.question_id, jobs.payload_json,
+                      analyses.id AS analysis_id, analyses.asset_id
+               FROM jobs LEFT JOIN analyses ON analyses.id = jobs.analysis_id
+               WHERE jobs.status = 'queued'
+               ORDER BY jobs.created_at, jobs.id LIMIT 1"""
+        ).fetchone()
+        if not row:
+            return None
+        stage = {
+            "question": "retrieval",
+            "index_update": "indexing",
+        }.get(row["type"], "validation")
+        updated = connection.execute(
+            """UPDATE jobs SET status = 'running', stage = ?, started_at = COALESCE(started_at, ?),
+               updated_at = ?, progress = ?
+               WHERE id = ? AND status = 'queued'""",
+            (
+                stage,
+                timestamp,
+                timestamp,
+                json.dumps({"processed_units": 0, "total_units": 1}),
+                row["job_id"],
+            ),
+        )
+        if not updated.rowcount:
+            return None
+        return dict(row)
 
 
 def run_worker_loop(
@@ -73,25 +193,46 @@ def run_worker_loop(
     process_index_update: Processor,
     process_asset: AnalysisProcessor,
     sleep_fn: Callable[[float], Any] = time.sleep,
-) -> None:
-    """Process one queued job at a time until the worker thread stops."""
-    while True:
-        with db_factory() as connection:
-            row = connection.execute(
-                """SELECT jobs.id AS job_id, jobs.type, jobs.question_id, jobs.payload_json,
-                          analyses.id AS analysis_id, analyses.asset_id
-                   FROM jobs LEFT JOIN analyses ON analyses.id = jobs.analysis_id
-                   WHERE jobs.status = 'queued' ORDER BY jobs.created_at LIMIT 1"""
-            ).fetchone()
-        if row:
-            if row["type"] == "question":
-                process_question(row["job_id"], row["question_id"], row["payload_json"])
-            elif row["type"] == "index_update":
-                process_index_update(row["job_id"], row["payload_json"])
-            elif row["analysis_id"]:
-                process_asset(row["job_id"], row["analysis_id"], row["asset_id"])
-        else:
-            sleep_fn(1)
+    now_factory: Clock = lambda: datetime.now(timezone.utc).isoformat(),
+    started_callback: StartedCallback | None = None,
+    startup_recovery: Callable[[], None] | None = None,
+) -> bool:
+    """Process one queued job at a time while owning the process lease."""
+    owner_id = str(uuid.uuid4())
+    if not _acquire_worker_lease(db_factory, owner_id, now_factory()):
+        return False
+    heartbeat_stop = threading.Event()
+
+    def heartbeat_loop() -> None:
+        while not heartbeat_stop.wait(5):
+            if not _heartbeat_worker_lease(db_factory, owner_id, now_factory()):
+                heartbeat_stop.set()
+                return
+
+    heartbeat_thread = threading.Thread(target=heartbeat_loop, name="analysis-worker-lease", daemon=True)
+    heartbeat_thread.start()
+    try:
+        if startup_recovery:
+            startup_recovery()
+        if started_callback:
+            started_callback()
+        while not heartbeat_stop.is_set():
+            if not _heartbeat_worker_lease(db_factory, owner_id, now_factory()):
+                return False
+            row = _claim_next_job(db_factory, now_factory())
+            if row:
+                if row["type"] == "question":
+                    process_question(row["job_id"], row["question_id"], row["payload_json"])
+                elif row["type"] == "index_update":
+                    process_index_update(row["job_id"], row["payload_json"])
+                elif row["analysis_id"]:
+                    process_asset(row["job_id"], row["analysis_id"], row["asset_id"])
+            else:
+                sleep_fn(1)
+    finally:
+        heartbeat_stop.set()
+        _release_worker_lease(db_factory, owner_id)
+    return True
 
 
 __all__ = ["recover_interrupted_jobs", "run_worker_loop"]

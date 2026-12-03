@@ -27,6 +27,7 @@ class AssetsRouterDependencies:
     idempotency_hash: Callable[[Any], str]
     cached_idempotent_response: Callable[[Optional[str], str, str], Optional[dict[str, Any]]]
     store_idempotent_response: Callable[[Optional[str], str, str, dict[str, Any]], None]
+    release_idempotent_response: Callable[[Optional[str], str, str], None]
     inspect_media: Callable[[Path, str], dict[str, Any]]
     safe_name: Callable[[str], str]
     upload_dir: Path
@@ -89,41 +90,39 @@ def build_assets_router(deps: AssetsRouterDependencies) -> APIRouter:
             return cached
         try:
             media_info = deps.inspect_media(destination, content_type)
-        except HTTPException:
-            destination.unlink(missing_ok=True)
-            raise
-        timestamp = deps.now_factory()
-        if recorded_at:
-            from datetime import datetime, timezone
+            timestamp = deps.now_factory()
+            if recorded_at:
+                from datetime import datetime, timezone
 
-            try:
-                recorded_at = datetime.fromisoformat(recorded_at.replace("Z", "+00:00")).astimezone(timezone.utc).isoformat()
-            except ValueError as exc:
-                destination.unlink(missing_ok=True)
-                raise HTTPException(422, "recorded_at должен быть датой ISO 8601.") from exc
-        with deps.db_factory() as connection:
-            if streamer_id and not connection.execute("SELECT 1 FROM streamers WHERE id = ?", (streamer_id,)).fetchone():
-                destination.unlink(missing_ok=True)
-                raise HTTPException(404, "Стример не найден.")
-            if profile_id and not connection.execute("SELECT 1 FROM profiles WHERE id = ?", (profile_id,)).fetchone():
-                destination.unlink(missing_ok=True)
-                raise HTTPException(404, "Профиль анализа не найден.")
-            connection.execute(
-                """INSERT INTO assets
-                   (id, streamer_id, title, source_url, recorded_at, filename, media_type, size_bytes,
-                    sha256, path, status, created_at, duration_sec, width, height,
-                    video_codec, audio_codec, has_audio, technical_warnings)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (asset_id, streamer_id, title or file.filename or "Материал", source_url, recorded_at,
-                 file.filename or "upload", content_type, size, digest.hexdigest(),
-                 str(destination), "uploaded", timestamp, media_info["duration_sec"],
-                 media_info["width"], media_info["height"], media_info["video_codec"],
-                 media_info["audio_codec"], int(media_info["has_audio"]),
-                 json.dumps(media_info["technical_warnings"], ensure_ascii=False)),
-            )
-        response = {"asset_id": asset_id, "status": "uploaded", "size_bytes": size, **media_info}
-        deps.store_idempotent_response(idempotency_key, "/api/v1/assets", request_hash, response)
-        return response
+                try:
+                    recorded_at = datetime.fromisoformat(recorded_at.replace("Z", "+00:00")).astimezone(timezone.utc).isoformat()
+                except ValueError as exc:
+                    raise HTTPException(422, "recorded_at должен быть датой ISO 8601.") from exc
+            with deps.db_factory() as connection:
+                if streamer_id and not connection.execute("SELECT 1 FROM streamers WHERE id = ?", (streamer_id,)).fetchone():
+                    raise HTTPException(404, "Стример не найден.")
+                if profile_id and not connection.execute("SELECT 1 FROM profiles WHERE id = ?", (profile_id,)).fetchone():
+                    raise HTTPException(404, "Профиль анализа не найден.")
+                connection.execute(
+                    """INSERT INTO assets
+                       (id, streamer_id, title, source_url, recorded_at, filename, media_type, size_bytes,
+                        sha256, path, status, created_at, duration_sec, width, height,
+                        video_codec, audio_codec, has_audio, technical_warnings)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (asset_id, streamer_id, title or file.filename or "Материал", source_url, recorded_at,
+                     file.filename or "upload", content_type, size, digest.hexdigest(),
+                     str(destination), "uploaded", timestamp, media_info["duration_sec"],
+                     media_info["width"], media_info["height"], media_info["video_codec"],
+                     media_info["audio_codec"], int(media_info["has_audio"]),
+                     json.dumps(media_info["technical_warnings"], ensure_ascii=False)),
+                )
+            response = {"asset_id": asset_id, "status": "uploaded", "size_bytes": size, **media_info}
+            deps.store_idempotent_response(idempotency_key, "/api/v1/assets", request_hash, response)
+            return response
+        except Exception:
+            destination.unlink(missing_ok=True)
+            deps.release_idempotent_response(idempotency_key, "/api/v1/assets", request_hash)
+            raise
 
     @router.get("/api/v1/assets", tags=["Материалы"], summary="Получить список материалов")
     def list_assets(

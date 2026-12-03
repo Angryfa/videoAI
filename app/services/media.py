@@ -12,11 +12,24 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Optional
 
+from app.services.processes import run_process
+
 
 IMAGE_TYPES = {"image/jpeg", "image/png"}
 MAX_IMAGE_PIXELS = 20_000_000
 DbFactory = Callable[[], sqlite3.Connection]
 Clock = Callable[[], str]
+
+
+def frame_sampling_interval(settings: Optional[dict[str, Any]] = None) -> float:
+    """Return the effective interval shared by stored frames and Qwen."""
+    settings = settings or {}
+    base_interval = max(0.1, float(settings.get("frame_interval_seconds", 2.0)))
+    segment_seconds = max(1.0, float(settings.get("segment_seconds", 30)))
+    max_per_segment = max(1, int(settings.get("max_frames_per_segment", 24)))
+    # Widen the interval when necessary so extraction never silently drops
+    # frames that the visual model was supposed to receive.
+    return max(base_interval, segment_seconds / max_per_segment)
 
 
 class MediaValidationError(ValueError):
@@ -36,7 +49,7 @@ def inspect_media(path: Path, media_type: str) -> dict[str, Any]:
     """Read media metadata and enforce the input limits from the specification."""
     command = ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)]
     try:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+        result = run_process(command, timeout=30)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise MediaValidationError(503, "Не удалось проверить медиафайл через ffprobe.") from exc
     if result.returncode != 0:
@@ -47,10 +60,13 @@ def inspect_media(path: Path, media_type: str) -> dict[str, Any]:
         raise MediaValidationError(422, "Не удалось прочитать технические метаданные файла.") from exc
 
     streams = metadata.get("streams", [])
+    format_name = str(metadata.get("format", {}).get("format_name") or "")
     video = next((item for item in streams if item.get("codec_type") == "video"), None)
     audio = next((item for item in streams if item.get("codec_type") == "audio"), None)
     if media_type.startswith("video/") and not video:
         raise MediaValidationError(422, "В файле не найдена видеодорожка.")
+    if media_type in IMAGE_TYPES and not video:
+        raise MediaValidationError(422, "В файле не найдена графическая дорожка.")
     duration_value = (video or {}).get("duration") or metadata.get("format", {}).get("duration")
     duration = float(duration_value) if duration_value else None
     width = int(video["width"]) if video and video.get("width") else None
@@ -59,6 +75,11 @@ def inspect_media(path: Path, media_type: str) -> dict[str, Any]:
     audio_codec = audio.get("codec_name") if audio else None
     warnings: list[str] = []
     if media_type.startswith("video/"):
+        container_names = set(format_name.split(","))
+        if not container_names.intersection({"mov", "mp4", "m4v", "3gp", "3g2", "mj2"}):
+            raise MediaValidationError(422, f"Ожидался контейнер MP4/MOV, обнаружен: {format_name or 'неизвестно'}.")
+        if duration is None or duration <= 0 or not width or not height:
+            raise MediaValidationError(422, "У видео отсутствуют обязательные метаданные длительности или размера.")
         if duration is not None and duration > 20 * 60:
             raise MediaValidationError(422, "Длительность видео не должна превышать 20 минут.")
         if width and height and (max(width, height) > 1920 or min(width, height) > 1080):
@@ -69,8 +90,14 @@ def inspect_media(path: Path, media_type: str) -> dict[str, Any]:
             warnings.append(f"Аудиокодек {audio_codec} отличается от рекомендуемого AAC.")
         if not audio:
             warnings.append("Аудиодорожка отсутствует.")
-    elif media_type in IMAGE_TYPES and width and height and width * height > MAX_IMAGE_PIXELS:
-        raise MediaValidationError(422, "Разрешение изображения не должно превышать 20 мегапикселей.")
+    elif media_type in IMAGE_TYPES:
+        expected_codec = "mjpeg" if media_type == "image/jpeg" else "png"
+        if codec != expected_codec:
+            raise MediaValidationError(422, f"Ожидалось изображение {media_type}, обнаружен кодек: {codec or 'неизвестно'}.")
+        if not width or not height:
+            raise MediaValidationError(422, "У изображения отсутствуют обязательные размеры.")
+        if width * height > MAX_IMAGE_PIXELS:
+            raise MediaValidationError(422, "Разрешение изображения не должно превышать 20 мегапикселей.")
     return {
         "duration_sec": duration,
         "width": width,
@@ -90,6 +117,7 @@ def extract_analysis_frames(
     uploads_dir: Path,
     db_factory: DbFactory,
     now_factory: Clock,
+    cancel_check: Optional[Callable[[], None]] = None,
 ) -> int:
     """Persist one normalized JPEG frame every configured interval."""
     frame_dir = uploads_dir / "frames" / analysis_id
@@ -98,7 +126,7 @@ def extract_analysis_frames(
         old_frame.unlink(missing_ok=True)
     pattern = str(frame_dir / "frame_%06d.jpg")
     settings = settings or {}
-    interval = max(0.1, float(settings.get("frame_interval_seconds", 2.0)))
+    interval = frame_sampling_interval(settings)
     command = [
         "ffmpeg",
         "-y",
@@ -111,7 +139,7 @@ def extract_analysis_frames(
         pattern,
     ]
     try:
-        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
+        result = run_process(command, timeout=300, cancel_check=cancel_check)
     except (OSError, subprocess.TimeoutExpired):
         return 0
     if result.returncode != 0:
@@ -135,15 +163,39 @@ def extract_analysis_frames(
         selected_frames.append((frame_path, timestamp_sec))
     timestamp = now_factory()
     with db_factory() as connection:
-        connection.execute("DELETE FROM frames WHERE analysis_id = ?", (analysis_id,))
-        for frame_path, timestamp_sec in selected_frames:
+        # Reuse the slot's existing identifier on a retry.  Events refer to
+        # frame IDs, so replacing every row with fresh UUIDs would invalidate
+        # links even when the extracted frame is identical.
+        existing = connection.execute(
+            "SELECT id FROM frames WHERE analysis_id = ? ORDER BY timestamp_sec ASC, id ASC",
+            (analysis_id,),
+        ).fetchall()
+        kept_ids: list[str] = []
+        for index, (frame_path, timestamp_sec) in enumerate(selected_frames):
             digest = hashlib.sha256(frame_path.read_bytes()).hexdigest()
+            frame_id = existing[index]["id"] if index < len(existing) else str(uuid.uuid4())
+            kept_ids.append(frame_id)
+            if index < len(existing):
+                connection.execute(
+                    """UPDATE frames SET timestamp_sec = ?, path = ?, sha256 = ?, created_at = ?
+                       WHERE id = ? AND analysis_id = ?""",
+                    (timestamp_sec, str(frame_path), digest, timestamp, frame_id, analysis_id),
+                )
+            else:
+                connection.execute(
+                    """INSERT INTO frames
+                       (id, analysis_id, timestamp_sec, path, sha256, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (frame_id, analysis_id, timestamp_sec, str(frame_path), digest, timestamp),
+                )
+        if kept_ids:
+            placeholders = ",".join("?" for _ in kept_ids)
             connection.execute(
-                """INSERT INTO frames
-                   (id, analysis_id, timestamp_sec, path, sha256, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
-                (str(uuid.uuid4()), analysis_id, timestamp_sec, str(frame_path), digest, timestamp),
+                f"DELETE FROM frames WHERE analysis_id = ? AND id NOT IN ({placeholders})",
+                (analysis_id, *kept_ids),
             )
+        else:
+            connection.execute("DELETE FROM frames WHERE analysis_id = ?", (analysis_id,))
     return len(selected_frames)
 
 
@@ -220,7 +272,9 @@ def normalize_audio_events(events: Optional[list[dict[str, Any]]], settings: dic
             "start_sec": round(start, 2),
             "end_sec": round(end, 2),
         })
-    return sorted(result, key=lambda item: (item["start_sec"], item["end_sec"], item["label"]))[:100]
+    # Keep the complete time line.  Pagination belongs to the API readers;
+    # truncating here silently discards late audio evidence from long videos.
+    return sorted(result, key=lambda item: (item["start_sec"], item["end_sec"], item["label"]))
 
 
 __all__ = [
@@ -230,4 +284,5 @@ __all__ = [
     "normalize_audio_events",
     "parse_visual_events",
     "safe_name",
+    "frame_sampling_interval",
 ]

@@ -48,19 +48,27 @@ def main() -> int:
                 "start_sec": frame_index * hop,
                 "end_sec": min(duration, (frame_index + 1) * hop),
             })
-    merged: list[dict] = []
+    # Merge each class on its own timeline.  The top-three candidates for one
+    # frame are interleaved by class, so comparing only the last global item
+    # loses long/late events whenever another class appears between them.
+    by_label: dict[str, list[dict]] = {}
     for event in candidates:
-        previous = merged[-1] if merged else None
-        if previous and previous["label"] == event["label"] and event["start_sec"] <= previous["end_sec"] + hop * 1.1:
-            previous["end_sec"] = event["end_sec"]
-            previous["score"] = max(previous["score"], event["score"])
-        else:
-            merged.append(event)
+        by_label.setdefault(event["label"], []).append(event)
+    merged: list[dict] = []
+    for label_events in by_label.values():
+        label_events.sort(key=lambda event: event["start_sec"])
+        for event in label_events:
+            previous = merged[-1] if merged and merged[-1]["label"] == event["label"] else None
+            if previous and event["start_sec"] <= previous["end_sec"] + hop * 1.1:
+                previous["end_sec"] = max(previous["end_sec"], event["end_sec"])
+                previous["score"] = max(previous["score"], event["score"])
+            else:
+                merged.append(event)
     merged.sort(key=lambda event: event["start_sec"])
     result = [
         {"label": event["label"], "score": round(event["score"], 4),
          "start_sec": round(event["start_sec"], 2), "end_sec": round(event["end_sec"], 2)}
-        for event in merged[:100]
+        for event in merged
     ]
     print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
     return 0

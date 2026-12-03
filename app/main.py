@@ -9,7 +9,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -47,9 +47,10 @@ from app.services.jobs import (
     terminal_progress as _terminal_progress_service,
 )
 from app.services.idempotency import (
-    cached_response as _cached_idempotent_response,
+    claim_or_cached_response as _claim_or_cached_idempotent_response,
     payload_hash as _idempotency_hash,
     require_key as _require_idempotency_key,
+    release_claim as _release_idempotent_claim,
     store_response as _store_idempotent_response,
 )
 from app.services.lifecycle import LifecycleDependencies, startup as run_startup
@@ -76,6 +77,7 @@ from app.routers.questions import QuestionRouterDependencies, build_question_rou
 from app.routers.streamers import StreamerRouterDependencies, build_streamer_router
 from app.models import (
     run_qwen_embedding,
+    run_qwen_embeddings,
     run_qwen_image_question,
     run_qwen_question,
     run_qwen_visual,
@@ -240,13 +242,21 @@ def process_index_update(job_id: str, payload_json: str) -> None:
 def worker_entry() -> None:
     """Mark the worker as ready and delegate scheduling to the runtime module."""
     global WORKER_STARTED
-    WORKER_STARTED = True
-    run_worker_loop(
+
+    def mark_started() -> None:
+        global WORKER_STARTED
+        WORKER_STARTED = True
+
+    started = run_worker_loop(
         db_factory=db,
         process_question=process_question,
         process_index_update=process_index_update,
         process_asset=process_asset,
+        now_factory=now,
+        started_callback=mark_started,
     )
+    if not started:
+        WORKER_STARTED = False
 
 
 @app.on_event("startup")
@@ -280,7 +290,17 @@ def require_idempotency_key(key: str) -> str:
 
 
 def cached_idempotent_response(key: Optional[str], endpoint: str, request_hash: str) -> Optional[dict[str, Any]]:
-    return _cached_idempotent_response(key, endpoint, request_hash, db_factory=db)
+    return _claim_or_cached_idempotent_response(
+        key,
+        endpoint,
+        request_hash,
+        db_factory=db,
+        now_factory=now,
+    )
+
+
+def release_idempotent_response(key: Optional[str], endpoint: str, request_hash: str) -> None:
+    _release_idempotent_claim(key, endpoint, request_hash, db_factory=db)
 
 
 def store_idempotent_response(key: Optional[str], endpoint: str, request_hash: str, response: dict[str, Any]) -> None:
@@ -301,7 +321,13 @@ def inspect_media(path: Path, media_type: str) -> dict[str, Any]:
         raise HTTPException(exc.status_code, str(exc)) from exc
 
 
-def extract_analysis_frames(video_path: str, analysis_id: str, settings: Optional[dict[str, Any]] = None) -> int:
+def extract_analysis_frames(
+    video_path: str,
+    analysis_id: str,
+    settings: Optional[dict[str, Any]] = None,
+    *,
+    cancel_check: Optional[Callable[[], None]] = None,
+) -> int:
     """Persist frames using the media service with app-owned dependencies."""
     return _extract_analysis_frames(
         video_path,
@@ -310,6 +336,7 @@ def extract_analysis_frames(video_path: str, analysis_id: str, settings: Optiona
         uploads_dir=UPLOAD_DIR,
         db_factory=db,
         now_factory=now,
+        cancel_check=cancel_check,
     )
 
 
@@ -352,6 +379,10 @@ def update_job(job_id: str, *, stage: str, processed_units: int, total_units: in
 def model_heartbeat(job_id: str, stage: str) -> None:
     """Keep a long-running model job visibly alive without changing progress."""
     _set_job_progress(job_id, stage=stage)
+    # Heartbeats are also cancellation checkpoints for model subprocesses.
+    # This makes a stop request observable while Qwen/Whisper/YAMNet is still
+    # running instead of waiting for the next pipeline stage.
+    check_cancellation(job_id)
 
 
 def process_asset(job_id: str, analysis_id: str, asset_id: str) -> None:
@@ -389,19 +420,48 @@ def _search_dependencies() -> SearchDependencies:
         now_factory=now,
         model_config=model_config,
         embed=run_qwen_embedding,
+        embed_many=run_qwen_embeddings,
     )
 
 
-def store_analysis_embedding(analysis_id: str, text: str, settings: Optional[dict[str, Any]] = None) -> bool:
-    return _store_analysis_embedding(analysis_id, text, settings, _search_dependencies())
+def store_analysis_embedding(
+    analysis_id: str,
+    text: str,
+    settings: Optional[dict[str, Any]] = None,
+    *,
+    cancel_check: Optional[Callable[[], None]] = None,
+) -> bool:
+    return _store_analysis_embedding(
+        analysis_id,
+        text,
+        settings,
+        _search_dependencies(),
+        cancel_check=cancel_check,
+    )
 
 
-def reindex_analysis(analysis_id: str) -> bool:
-    return _reindex_analysis(analysis_id, _search_dependencies())
+def reindex_analysis(
+    analysis_id: str,
+    *,
+    cancel_check: Optional[Callable[[], None]] = None,
+) -> bool:
+    return _reindex_analysis(analysis_id, _search_dependencies(), cancel_check=cancel_check)
 
 
-def store_knowledge_embedding(knowledge_id: str, text: str, settings: Optional[dict[str, Any]] = None) -> bool:
-    return _store_knowledge_embedding(knowledge_id, text, settings, _search_dependencies())
+def store_knowledge_embedding(
+    knowledge_id: str,
+    text: str,
+    settings: Optional[dict[str, Any]] = None,
+    *,
+    cancel_check: Optional[Callable[[], None]] = None,
+) -> bool:
+    return _store_knowledge_embedding(
+        knowledge_id,
+        text,
+        settings,
+        _search_dependencies(),
+        cancel_check=cancel_check,
+    )
 
 
 def cosine_similarity(left: list[float], right: list[float]) -> float:
@@ -415,6 +475,7 @@ def search_context(
     asset_ids: Optional[list[str]] = None,
     recorded_from: Optional[str] = None,
     recorded_to: Optional[str] = None,
+    cancel_check: Optional[Callable[[], None]] = None,
 ) -> list[sqlite3.Row]:
     return _search_context(
         question,
@@ -423,11 +484,28 @@ def search_context(
         asset_ids=asset_ids,
         recorded_from=recorded_from,
         recorded_to=recorded_to,
+        cancel_check=cancel_check,
     )
 
 
-def search_knowledge(question: str, *, streamer_ids: Optional[list[str]] = None) -> list[sqlite3.Row]:
-    return _search_knowledge(question, _search_dependencies(), streamer_ids=streamer_ids)
+def search_knowledge(
+    question: str,
+    *,
+    streamer_ids: Optional[list[str]] = None,
+    scope_restricted: bool = False,
+    recorded_from: Optional[str] = None,
+    recorded_to: Optional[str] = None,
+    cancel_check: Optional[Callable[[], None]] = None,
+) -> list[sqlite3.Row]:
+    return _search_knowledge(
+        question,
+        _search_dependencies(),
+        streamer_ids=streamer_ids,
+        scope_restricted=scope_restricted,
+        recorded_from=recorded_from,
+        recorded_to=recorded_to,
+        cancel_check=cancel_check,
+    )
 
 
 def collect_question_sources(
@@ -530,12 +608,19 @@ def _question_answer_dependencies() -> QuestionAnswerDependencies:
     )
 
 
-def complete_question(payload: QuestionCreate, *, question_id: Optional[str] = None, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+def complete_question(
+    payload: QuestionCreate,
+    *,
+    question_id: Optional[str] = None,
+    idempotency_key: Optional[str] = None,
+    cancel_check: Optional[Callable[[], None]] = None,
+) -> dict[str, Any]:
     return run_complete_question(
         _question_answer_dependencies(),
         payload,
         question_id=question_id,
         idempotency_key=idempotency_key,
+        cancel_check=cancel_check,
     )
 
 app.include_router(build_access_router(AccessRouterDependencies(
@@ -568,6 +653,7 @@ app.include_router(build_assets_router(AssetsRouterDependencies(
     idempotency_hash=idempotency_hash,
     cached_idempotent_response=cached_idempotent_response,
     store_idempotent_response=store_idempotent_response,
+    release_idempotent_response=release_idempotent_response,
     inspect_media=inspect_media,
     safe_name=safe_name,
     upload_dir=UPLOAD_DIR,
@@ -590,6 +676,7 @@ app.include_router(build_knowledge_router(KnowledgeRouterDependencies(
     encode_cursor=encode_list_cursor,
     decode_cursor=decode_list_cursor,
     ensure_queue_capacity=ensure_queue_capacity,
+    current_user=current_user,
 )))
 app.include_router(build_analysis_router(AnalysisRouterDependencies(
     db_factory=db,
@@ -601,6 +688,7 @@ app.include_router(build_analysis_router(AnalysisRouterDependencies(
     idempotency_hash=idempotency_hash,
     cached_idempotent_response=cached_idempotent_response,
     store_idempotent_response=store_idempotent_response,
+    release_idempotent_response=release_idempotent_response,
     ensure_queue_capacity=ensure_queue_capacity,
     model_config=model_config,
     model_config_revision=model_config_revision,
@@ -617,6 +705,7 @@ app.include_router(build_question_router(QuestionRouterDependencies(
     idempotency_hash=idempotency_hash,
     cached_idempotent_response=cached_idempotent_response,
     store_idempotent_response=store_idempotent_response,
+    release_idempotent_response=release_idempotent_response,
     ensure_queue_capacity=ensure_queue_capacity,
 )))
 app.include_router(build_feedback_router(FeedbackRouterDependencies(
@@ -627,4 +716,5 @@ app.include_router(build_feedback_router(FeedbackRouterDependencies(
     decode_cursor=decode_list_cursor,
     ensure_queue_capacity=ensure_queue_capacity,
     save_result_revision=save_result_revision,
+    current_user=current_user,
 )))

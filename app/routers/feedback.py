@@ -3,15 +3,41 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import Response
 
 from app.schemas import FeedbackCreate
+
+
+def _validated_interval(value: dict[str, Any], current: sqlite3.Row) -> tuple[Optional[float], Optional[float]]:
+    """Validate corrected evidence time bounds before writing them."""
+    start = value.get("start_sec", current["start_sec"] if "start_sec" in current.keys() else None)
+    end = value.get("end_sec", current["end_sec"] if "end_sec" in current.keys() else None)
+    if (start is None) != (end is None):
+        raise HTTPException(422, "start_sec и end_sec должны передаваться вместе.")
+    if start is None:
+        return None, None
+    if isinstance(start, bool) or isinstance(end, bool):
+        raise HTTPException(422, "Таймкоды должны быть числами.")
+    try:
+        start_value, end_value = float(start), float(end)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(422, "Таймкоды должны быть числами.") from exc
+    if not math.isfinite(start_value) or not math.isfinite(end_value) or start_value < 0 or end_value <= start_value:
+        raise HTTPException(422, "Таймкоды должны удовлетворять 0 <= start_sec < end_sec.")
+    return start_value, end_value
+
+
+def _corrected_mapping(value: Any, label: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise HTTPException(422, f"Для исправления {label} нужен JSON-объект с полями результата.")
+    return value
 
 
 @dataclass(frozen=True)
@@ -23,6 +49,7 @@ class FeedbackRouterDependencies:
     decode_cursor: Callable[[Optional[str]], Optional[tuple[str, str]]]
     ensure_queue_capacity: Callable[[], None]
     save_result_revision: Callable[[sqlite3.Connection, str, str, int, sqlite3.Row, str, Optional[str], str], None]
+    current_user: Optional[Callable[[Optional[str]], dict[str, Any]]] = None
 
 
 def build_feedback_router(deps: FeedbackRouterDependencies) -> APIRouter:
@@ -92,7 +119,8 @@ def build_feedback_router(deps: FeedbackRouterDependencies) -> APIRouter:
             else:
                 connection.execute(
                     """UPDATE questions SET answer = ?, source_ids = ?, sources = ?, coverage = ?,
-                       insufficient_evidence = ?, warnings = ?, status = ?, revision = ?, updated_at = ?
+                       insufficient_evidence = ?, warnings = ?, status = ?, review_status = 'corrected',
+                       revision = ?, updated_at = ?
                        WHERE id = ?""",
                     (value.get("answer"), value.get("source_ids", "[]") if isinstance(value.get("source_ids", "[]"), str) else json.dumps(value.get("source_ids", []), ensure_ascii=False),
                      value.get("sources", "[]") if isinstance(value.get("sources", "[]"), str) else json.dumps(value.get("sources", []), ensure_ascii=False),
@@ -105,9 +133,11 @@ def build_feedback_router(deps: FeedbackRouterDependencies) -> APIRouter:
         return {"target_type": target_type, "target_id": target_id, "status": "restored", "restored_from_revision": revision, "revision": next_revision}
 
     @router.post("/api/v1/feedback", status_code=202, tags=["Обратная связь"], summary="Подтвердить или исправить результат")
-    def create_feedback(payload: FeedbackCreate) -> dict[str, Any]:
+    def create_feedback(payload: FeedbackCreate, authorization: Optional[str] = Header(None)) -> dict[str, Any]:
         feedback_id = str(uuid.uuid4())
         timestamp = deps.now_factory()
+        actor = deps.current_user(authorization) if deps.current_user and authorization else None
+        author_id = actor.get("id") if actor else None
         reindex_id: Optional[str] = None
         index_job_id: Optional[str] = None
         if payload.action in {"correct", "reject"} and payload.target_type in {"analysis", "segment", "event"}:
@@ -123,6 +153,9 @@ def build_feedback_router(deps: FeedbackRouterDependencies) -> APIRouter:
             if not target:
                 raise HTTPException(404, "Целевой результат не найден.")
             current_revision = int(target["revision"] or 1)
+            # Preserve the exact value that was reviewed.  Export can then
+            # remain immutable even when the target is corrected later.
+            snapshot_json = json.dumps(dict(target), ensure_ascii=False)
             if payload.expected_revision is not None and payload.expected_revision != current_revision:
                 raise HTTPException(409, "REVISION_CONFLICT: результат уже изменился.")
             if payload.action == "correct" and payload.corrected_value is None:
@@ -161,20 +194,48 @@ def build_feedback_router(deps: FeedbackRouterDependencies) -> APIRouter:
                     reindex_id = payload.target_id
                 elif payload.target_type == "segment":
                     deps.save_result_revision(connection, payload.target_type, payload.target_id, current_revision, target, "before_correction", feedback_id, timestamp)
-                    text = value.get("text", "") if isinstance(value, dict) else str(value)
-                    connection.execute("UPDATE segments SET text = ?, review_status = 'corrected', revision = ?, updated_at = ? WHERE id = ?", (text, next_revision, timestamp, payload.target_id))
+                    corrected = _corrected_mapping(value, "сегмента")
+                    text = str(corrected.get("text", "")).strip()
+                    if not text:
+                        raise HTTPException(422, "Исправленный сегмент должен содержать непустой text.")
+                    start, end = _validated_interval(corrected, target)
+                    connection.execute(
+                        """UPDATE segments SET start_sec = ?, end_sec = ?, text = ?, language = ?,
+                           speaker_id = ?, evidence_kind = ?, review_status = 'corrected', revision = ?, updated_at = ?
+                           WHERE id = ?""",
+                        (start, end, text, corrected.get("language", target["language"]),
+                         corrected.get("speaker_id", target["speaker_id"]),
+                         corrected.get("evidence_kind", target["evidence_kind"]), next_revision, timestamp, payload.target_id),
+                    )
                     updated = connection.execute("SELECT * FROM segments WHERE id = ?", (payload.target_id,)).fetchone()
                     deps.save_result_revision(connection, payload.target_type, payload.target_id, next_revision, updated, "feedback", feedback_id, timestamp)
                 elif payload.target_type == "event":
                     deps.save_result_revision(connection, payload.target_type, payload.target_id, current_revision, target, "before_correction", feedback_id, timestamp)
-                    label = value.get("label", "") if isinstance(value, dict) else str(value)
-                    connection.execute("UPDATE events SET label = ?, review_status = 'corrected', revision = ?, updated_at = ? WHERE id = ?", (label, next_revision, timestamp, payload.target_id))
+                    corrected = _corrected_mapping(value, "события")
+                    label = str(corrected.get("label", "")).strip()
+                    if not label:
+                        raise HTTPException(422, "Исправленное событие должно содержать непустой label.")
+                    start, end = _validated_interval(corrected, target)
+                    details = corrected.get("details", target["details"])
+                    if not isinstance(details, str):
+                        details = json.dumps(details, ensure_ascii=False)
+                    connection.execute(
+                        """UPDATE events SET category = ?, label = ?, start_sec = ?, end_sec = ?,
+                           score = ?, evidence_kind = ?, details = ?, review_status = 'corrected',
+                           revision = ?, updated_at = ? WHERE id = ?""",
+                        (corrected.get("category", target["category"]), label, start, end,
+                         corrected.get("score", target["score"]), corrected.get("evidence_kind", target["evidence_kind"]),
+                         details, next_revision, timestamp, payload.target_id),
+                    )
                     updated = connection.execute("SELECT * FROM events WHERE id = ?", (payload.target_id,)).fetchone()
                     deps.save_result_revision(connection, payload.target_type, payload.target_id, next_revision, updated, "feedback", feedback_id, timestamp)
                 else:
                     deps.save_result_revision(connection, payload.target_type, payload.target_id, current_revision, target, "before_correction", feedback_id, timestamp)
                     answer = value.get("answer", "") if isinstance(value, dict) else str(value)
-                    connection.execute("UPDATE questions SET answer = ?, revision = ?, updated_at = ? WHERE id = ?", (answer, next_revision, timestamp, payload.target_id))
+                    answer = str(answer).strip()
+                    if not answer:
+                        raise HTTPException(422, "Исправленный ответ не должен быть пустым.")
+                    connection.execute("UPDATE questions SET answer = ?, review_status = 'corrected', revision = ?, updated_at = ? WHERE id = ?", (answer, next_revision, timestamp, payload.target_id))
                     updated = connection.execute("SELECT * FROM questions WHERE id = ?", (payload.target_id,)).fetchone()
                     deps.save_result_revision(connection, payload.target_type, payload.target_id, next_revision, updated, "feedback", feedback_id, timestamp)
             elif payload.action in {"confirm", "reject"}:
@@ -182,19 +243,26 @@ def build_feedback_router(deps: FeedbackRouterDependencies) -> APIRouter:
                 review_status = "confirmed" if payload.action == "confirm" else "rejected"
                 connection.execute(f"UPDATE {table} SET review_status = ? WHERE id = ?", (review_status, payload.target_id))
             connection.execute(
-                "INSERT INTO feedback VALUES (?, ?, ?, ?, ?, ?, ?, 'completed')",
+                """INSERT INTO feedback
+                   (id, target_type, target_id, action, corrected_value, comment,
+                    created_at, status, author_id, target_revision, snapshot_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?)""",
                 (feedback_id, payload.target_type, payload.target_id, payload.action,
                  json.dumps(payload.corrected_value, ensure_ascii=False) if payload.corrected_value is not None else None,
-                 payload.comment, timestamp),
+                 payload.comment, timestamp, author_id, current_revision, snapshot_json),
             )
             if reindex_id:
+                # Do not let a stale semantic vector retrieve the old text
+                # while the queued rebuild is waiting for the worker.
+                connection.execute("DELETE FROM analysis_embeddings WHERE analysis_id = ?", (reindex_id,))
+                connection.execute("DELETE FROM search_chunks WHERE analysis_id = ?", (reindex_id,))
                 index_job_id = str(uuid.uuid4())
                 connection.execute(
                     """INSERT INTO jobs (id, type, status, stage, progress, payload_json, attempt, created_at, updated_at)
                        VALUES (?, 'index_update', 'queued', 'queued', ?, ?, 1, ?, ?)""",
                     (index_job_id, json.dumps({"processed_units": 0, "total_units": 1}), json.dumps({"target_type": "analysis", "target_id": reindex_id}), timestamp, timestamp),
                 )
-        response = {"id": feedback_id, **payload.model_dump(), "revision": next_revision, "status": "queued" if index_job_id else "completed", "created_at": timestamp}
+        response = {"id": feedback_id, **payload.model_dump(), "author_id": author_id, "revision": next_revision, "status": "queued" if index_job_id else "completed", "created_at": timestamp}
         if index_job_id:
             response["job_id"] = index_job_id
         return response
@@ -233,7 +301,20 @@ def build_feedback_router(deps: FeedbackRouterDependencies) -> APIRouter:
     @router.get("/api/v1/datasets/export", tags=["Обратная связь"], summary="Экспортировать подтверждённые примеры JSONL")
     def export_dataset() -> Response:
         with deps.db_factory() as connection:
-            rows = connection.execute("SELECT * FROM feedback WHERE action IN ('confirm', 'correct') ORDER BY created_at, id").fetchall()
+            # A target can have several feedback records over its lifetime
+            # (confirm -> reject -> correct, for example).  The dataset must
+            # represent only the current decision, not every historical one.
+            feedback_rows = connection.execute(
+                "SELECT * FROM feedback ORDER BY created_at ASC, id ASC"
+            ).fetchall()
+            latest_feedback: dict[tuple[str, str], sqlite3.Row] = {}
+            for feedback_row in feedback_rows:
+                latest_feedback[(feedback_row["target_type"], feedback_row["target_id"])] = feedback_row
+            rows = [
+                row for row in latest_feedback.values()
+                if row["action"] in {"confirm", "correct"}
+            ]
+            rows.sort(key=lambda row: (row["created_at"], row["id"]))
 
             def parse_json(value: Any, fallback: Any = None) -> Any:
                 if value in (None, ""):
@@ -258,6 +339,9 @@ def build_feedback_router(deps: FeedbackRouterDependencies) -> APIRouter:
                 feedback = deps.row_dict(row)
                 target_type, target_id = feedback["target_type"], feedback["target_id"]
                 corrected = parse_json(feedback.get("corrected_value"))
+                snapshot = parse_json(feedback.get("snapshot_json"), {})
+                if not isinstance(snapshot, dict):
+                    snapshot = {}
                 target: Optional[sqlite3.Row] = None
                 analysis_id: Optional[str] = None
                 task_type, input_data, original = target_type, {}, None
@@ -284,15 +368,57 @@ def build_feedback_router(deps: FeedbackRouterDependencies) -> APIRouter:
                         task_type = "question_answer"
                         input_data = {"question": target["question"], "source_ids": parse_json(target["source_ids"], [])}
                         original = target["answer"] or ""
+                # Feedback may outlive a deleted result.  Such an item is not
+                # a usable training example and must not be exported as a
+                # synthetic *_missing record.
                 if target is None:
-                    task_type, original = f"{target_type}_missing", None
+                    continue
+                if "review_status" in target.keys() and target["review_status"] == "rejected":
+                    continue
+                # The current row is used for existence/rejection checks.  For
+                # the example input itself prefer the immutable pre-feedback
+                # snapshot captured with this record.
+                source_target: dict[str, Any] = snapshot or dict(target)
+                if target_type == "analysis":
+                    input_data = {"asset_id": source_target.get("asset_id", target["asset_id"])}
+                    original = source_target.get("summary", target["summary"])
+                elif target_type == "segment":
+                    input_data = {
+                        "start_sec": source_target.get("start_sec", target["start_sec"]),
+                        "end_sec": source_target.get("end_sec", target["end_sec"]),
+                        "language": source_target.get("language", target["language"]),
+                        "speaker_id": source_target.get("speaker_id", target["speaker_id"]),
+                    }
+                    original = source_target.get("text", target["text"])
+                elif target_type == "event":
+                    input_data = {
+                        "category": source_target.get("category", target["category"]),
+                        "start_sec": source_target.get("start_sec", target["start_sec"]),
+                        "end_sec": source_target.get("end_sec", target["end_sec"]),
+                        "score": source_target.get("score", target["score"]),
+                        "details": parse_json(source_target.get("details", target["details"]), {}),
+                    }
+                    original = source_target.get("label", target["label"])
+                elif target_type == "answer":
+                    input_data = {
+                        "question": source_target.get("question", target["question"]),
+                        "source_ids": parse_json(source_target.get("source_ids", target["source_ids"]), []),
+                    }
+                    original = source_target.get("answer", target["answer"]) or ""
                 source = provenance(analysis_id)
                 input_data.update({k: source[k] for k in ("asset_id", "filename", "title") if k in source})
                 lines.append(json.dumps({
                     "example_id": feedback["id"], "task_type": task_type,
                     "target_type": target_type, "target_id": target_id,
                     "input": input_data, "answer": corrected if corrected is not None else original,
-                    "source": {**source, "feedback_action": feedback["action"], "comment": feedback["comment"], "created_at": feedback["created_at"]},
+                    "source": {
+                        **source,
+                        "feedback_action": feedback["action"],
+                        "comment": feedback["comment"],
+                        "created_at": feedback["created_at"],
+                        "target_revision": feedback.get("target_revision"),
+                        "review_status": target["review_status"] if "review_status" in target.keys() else None,
+                    },
                 }, ensure_ascii=False))
         return Response("\n".join(lines) + ("\n" if lines else ""), media_type="application/jsonl")
 

@@ -50,7 +50,7 @@ body.design-v1-0 .upload-card::before { content: '01'; position: absolute; top: 
 body.design-v1-0 .access-card { background: var(--color-ash); border-color: transparent; }
 body.design-v1-0 .question-card { margin-top: 32px; }
 body.design-v1-0 .view-section:not(.hero-section) { scroll-margin-top: 90px; }
-body.design-v1-0 .view-section[data-view="jobs"], body.design-v1-0 .view-section[data-view="materials"], body.design-v1-0 .view-section[data-view="chat"], body.design-v1-0 .view-section[data-view="profiles"] { margin-top: 56px; }
+body.design-v1-0 .view-section[data-view="jobs"], body.design-v1-0 .view-section[data-view="materials"], body.design-v1-0 .view-section[data-view="knowledge"], body.design-v1-0 .view-section[data-view="chat"], body.design-v1-0 .view-section[data-view="profiles"] { margin-top: 56px; }
 body.design-v1-0 section { border: 1px solid var(--color-hairline); border-radius: 6px; padding: 24px; margin: 32px 0; background: #fff; box-shadow: none; }
 body.design-v1-0 section:first-of-type { margin-top: 0; }
 body.design-v1-0 .job { border-top-color: var(--color-hairline); padding: 18px 0; }

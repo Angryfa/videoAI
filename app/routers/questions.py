@@ -24,6 +24,7 @@ class QuestionRouterDependencies:
     idempotency_hash: Callable[[Any], str]
     cached_idempotent_response: Callable[[Optional[str], str, str], Optional[dict[str, Any]]]
     store_idempotent_response: Callable[[Optional[str], str, str, dict[str, Any]], None]
+    release_idempotent_response: Callable[[Optional[str], str, str], None]
     ensure_queue_capacity: Callable[[], None]
 
 
@@ -37,29 +38,77 @@ def build_question_router(deps: QuestionRouterDependencies) -> APIRouter:
         cached = deps.cached_idempotent_response(idempotency_key, "/api/v1/questions", request_hash)
         if cached is not None:
             return cached
-        deps.ensure_queue_capacity()
-        question_id = str(uuid.uuid4())
-        conversation_id = payload.conversation_id or str(uuid.uuid4())
-        timestamp = deps.now_factory()
-        with deps.db_factory() as connection:
-            if payload.conversation_id and not connection.execute("SELECT 1 FROM conversations WHERE id = ?", (conversation_id,)).fetchone():
-                raise HTTPException(404, "Диалог не найден.")
-            connection.execute(
-                "INSERT INTO conversations (id, title, created_at, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at",
-                (conversation_id, payload.question[:100], timestamp, timestamp),
-            )
-            connection.execute(
-                "INSERT INTO questions (id, conversation_id, question, answer, image_asset_ids, status, created_at, updated_at) VALUES (?, ?, ?, NULL, ?, 'queued', ?, ?)",
-                (question_id, conversation_id, payload.question, json.dumps(payload.image_asset_ids), timestamp, timestamp),
-            )
-            job_id = str(uuid.uuid4())
-            connection.execute(
-                "INSERT INTO jobs (id, type, question_id, status, stage, progress, payload_json, attempt, created_at, updated_at) VALUES (?, 'question', ?, 'queued', 'queued', ?, ?, 1, ?, ?)",
-                (job_id, question_id, json.dumps({"processed_units": 0, "total_units": 1}), json.dumps(payload.model_dump(), ensure_ascii=False), timestamp, timestamp),
-            )
-        response = {"question_id": question_id, "conversation_id": conversation_id, "job_id": job_id, "status": "queued", "answer": None}
-        deps.store_idempotent_response(idempotency_key, "/api/v1/questions", request_hash, response)
-        return response
+        try:
+            deps.ensure_queue_capacity()
+            question_id = str(uuid.uuid4())
+            conversation_id = payload.conversation_id or str(uuid.uuid4())
+            timestamp = deps.now_factory()
+            scope_payload = payload.scope.model_dump() if payload.scope else {
+                "streamer_ids": payload.streamer_ids,
+                "asset_ids": payload.asset_ids,
+                "recorded_from": None,
+                "recorded_to": None,
+            }
+            with deps.db_factory() as connection:
+                if payload.conversation_id and not connection.execute("SELECT 1 FROM conversations WHERE id = ?", (conversation_id,)).fetchone():
+                    raise HTTPException(404, "Диалог не найден.")
+                profile_revision = None
+                if payload.profile_id:
+                    profile = connection.execute("SELECT revision FROM profiles WHERE id = ?", (payload.profile_id,)).fetchone()
+                    if not profile:
+                        raise HTTPException(404, "Профиль анализа не найден.")
+                    profile_revision = profile["revision"]
+                scope_streamers = payload.scope.streamer_ids if payload.scope else payload.streamer_ids
+                scope_assets = payload.scope.asset_ids if payload.scope else payload.asset_ids
+                if scope_streamers:
+                    placeholders = ",".join("?" for _ in scope_streamers)
+                    found_streamers = connection.execute(
+                        "SELECT COUNT(*) FROM streamers WHERE id IN (" + placeholders + ")",
+                        scope_streamers,
+                    ).fetchone()[0]
+                    if found_streamers != len(set(scope_streamers)):
+                        raise HTTPException(422, "EMPTY_SCOPE: один или несколько стримеров не найдены.")
+                if scope_assets:
+                    placeholders = ",".join("?" for _ in scope_assets)
+                    found_assets = connection.execute(
+                        "SELECT COUNT(*) FROM assets WHERE id IN (" + placeholders + ")",
+                        scope_assets,
+                    ).fetchone()[0]
+                    if found_assets != len(set(scope_assets)):
+                        raise HTTPException(422, "EMPTY_SCOPE: один или несколько материалов не найдены.")
+                connection.execute(
+                    "INSERT INTO conversations (id, title, created_at, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at",
+                    (conversation_id, payload.question[:100], timestamp, timestamp),
+                )
+                connection.execute(
+                    """INSERT INTO questions
+                       (id, conversation_id, question, answer, image_asset_ids, mode,
+                        profile_id, profile_revision, scope_json, status, created_at, updated_at)
+                       VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, 'queued', ?, ?)""",
+                    (
+                        question_id,
+                        conversation_id,
+                        payload.question,
+                        json.dumps(payload.image_asset_ids),
+                        payload.mode,
+                        payload.profile_id,
+                        profile_revision,
+                        json.dumps(scope_payload, ensure_ascii=False),
+                        timestamp,
+                        timestamp,
+                    ),
+                )
+                job_id = str(uuid.uuid4())
+                connection.execute(
+                    "INSERT INTO jobs (id, type, question_id, dedupe_key, status, stage, progress, payload_json, attempt, created_at, updated_at) VALUES (?, 'question', ?, ?, 'queued', 'queued', ?, ?, 1, ?, ?)",
+                    (job_id, question_id, f"question:{question_id}", json.dumps({"processed_units": 0, "total_units": 1}), json.dumps(payload.model_dump(), ensure_ascii=False), timestamp, timestamp),
+                )
+            response = {"question_id": question_id, "conversation_id": conversation_id, "job_id": job_id, "status": "queued", "answer": None}
+            deps.store_idempotent_response(idempotency_key, "/api/v1/questions", request_hash, response)
+            return response
+        except Exception:
+            deps.release_idempotent_response(idempotency_key, "/api/v1/questions", request_hash)
+            raise
 
     @router.get("/api/v1/questions/{question_id}", tags=["Вопросы"], summary="Получить ответ на вопрос")
     def get_question(question_id: str) -> dict[str, Any]:
@@ -79,6 +128,8 @@ def build_question_router(deps: QuestionRouterDependencies) -> APIRouter:
         result["source_ids"] = json.loads(result["source_ids"] or "[]")
         result["image_asset_ids"] = json.loads(result.get("image_asset_ids") or "[]")
         result["sources"] = json.loads(result.get("sources") or "[]")
+        result["scope"] = json.loads(result.get("scope_json") or "{}")
+        result.pop("scope_json", None)
         result["insufficient_evidence"] = bool(result.get("insufficient_evidence"))
         result["warnings"] = json.loads(result.get("warnings") or "[]")
         if result.get("job_progress"):
@@ -137,6 +188,8 @@ def build_question_router(deps: QuestionRouterDependencies) -> APIRouter:
             item["source_ids"] = json.loads(item["source_ids"] or "[]")
             item["image_asset_ids"] = json.loads(item.get("image_asset_ids") or "[]")
             item["sources"] = json.loads(item.get("sources") or "[]")
+            item["scope"] = json.loads(item.get("scope_json") or "{}")
+            item.pop("scope_json", None)
             item["insufficient_evidence"] = bool(item.get("insufficient_evidence"))
             item["warnings"] = json.loads(item.get("warnings") or "[]")
             result["questions"].append(item)

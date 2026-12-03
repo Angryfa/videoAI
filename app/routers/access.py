@@ -16,8 +16,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import APIRouter, Header, HTTPException, Response
+from fastapi.responses import FileResponse
 
 from app.schemas import AccessUpdate, LoginCreate, UserCreate
+from app.services.processes import run_process
 
 
 @dataclass(frozen=True)
@@ -42,10 +44,15 @@ def build_access_router(dependencies: AccessRouterDependencies) -> APIRouter:
     now = dependencies.now_factory
     row_dict = dependencies.row_dict
 
-    @router.post("/api/v1/auth/register", status_code=201, tags=["Авторизация"], summary="Создать пользователя")
+    @router.post(
+        "/api/v1/auth/register",
+        status_code=201,
+        tags=["Авторизация"],
+        summary="Создать пользователя (только администратор)",
+        description="Регистрация закрыта: новый пользователь создаётся только авторизованным администратором.",
+    )
     def register_user(payload: UserCreate, authorization: Optional[str] = Header(None)) -> dict[str, Any]:
-        if payload.role == "admin":
-            dependencies.require_admin(authorization)
+        dependencies.require_admin(authorization)
         user_id = str(uuid.uuid4())
         timestamp = now()
         with db() as connection:
@@ -224,8 +231,12 @@ def build_access_router(dependencies: AccessRouterDependencies) -> APIRouter:
         archive_path = backup_dir / f"backup-{datetime.now().strftime('%Y%m%d-%H%M%S')}.tar.gz"
         script_path = dependencies.project_root / "scripts" / "backup.py"
         try:
-            completed = subprocess.run([sys.executable, str(script_path), "backup", "--output", str(archive_path)], cwd=dependencies.project_root, capture_output=True, text=True, timeout=600, check=False)
-        except subprocess.TimeoutExpired as exc:
+            completed = run_process(
+                [sys.executable, str(script_path), "backup", "--output", str(archive_path)],
+                cwd=str(dependencies.project_root),
+                timeout=600,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
             archive_path.unlink(missing_ok=True)
             raise HTTPException(504, "Создание резервной копии превысило лимит времени.") from exc
         if completed.returncode != 0 or not archive_path.exists():
@@ -246,6 +257,17 @@ def build_access_router(dependencies: AccessRouterDependencies) -> APIRouter:
             items.append({"filename": path.name, "size_bytes": stat.st_size, "created_at": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat()})
         return {"items": items}
 
+    @router.get("/api/v1/admin/backups/{filename}/download", tags=["Администрирование"], summary="Скачать резервную копию")
+    def download_admin_backup(filename: str, authorization: Optional[str] = Header(None)) -> FileResponse:
+        dependencies.require_admin(authorization)
+        if not re.fullmatch(r"backup-\d{8}-\d{6}\.tar\.gz", filename):
+            raise HTTPException(422, "Недопустимое имя резервной копии.")
+        archive_path = (dependencies.data_dir / "backups" / filename).resolve()
+        backup_dir = (dependencies.data_dir / "backups").resolve()
+        if archive_path.parent != backup_dir or not archive_path.is_file():
+            raise HTTPException(404, "Резервная копия не найдена.")
+        return FileResponse(archive_path, media_type="application/gzip", filename=filename)
+
     @router.post("/api/v1/admin/backups/{filename}/verify", tags=["Администрирование"], summary="Проверить резервную копию")
     def verify_admin_backup(filename: str, authorization: Optional[str] = Header(None)) -> dict[str, Any]:
         dependencies.require_admin(authorization)
@@ -257,8 +279,12 @@ def build_access_router(dependencies: AccessRouterDependencies) -> APIRouter:
             raise HTTPException(404, "Резервная копия не найдена.")
         script_path = dependencies.project_root / "scripts" / "backup.py"
         try:
-            completed = subprocess.run([sys.executable, str(script_path), "verify", str(archive_path)], cwd=dependencies.project_root, capture_output=True, text=True, timeout=600, check=False)
-        except subprocess.TimeoutExpired as exc:
+            completed = run_process(
+                [sys.executable, str(script_path), "verify", str(archive_path)],
+                cwd=str(dependencies.project_root),
+                timeout=600,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
             raise HTTPException(504, "Проверка резервной копии превысила лимит времени.") from exc
         if completed.returncode != 0:
             detail = (completed.stderr or completed.stdout or "Проверка резервной копии не пройдена.").strip()

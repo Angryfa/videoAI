@@ -22,8 +22,18 @@ class QuestionWorkerDependencies:
     terminal_progress: Callable[..., tuple[str, str]]
     cancelled_error: type[BaseException]
     model_config: Callable[[], dict[str, Any]]
-    reindex_analysis: Callable[[str], bool]
-    store_knowledge_embedding: Callable[[str, str], bool]
+    reindex_analysis: Callable[..., bool]
+    store_knowledge_embedding: Callable[..., bool]
+
+
+def _invoke_cancelable(function: Callable[..., Any], *args: Any, cancel_check: Callable[[], None], **kwargs: Any) -> Any:
+    """Keep injected callbacks compatible with pre-cancellation adapters."""
+    try:
+        return function(*args, cancel_check=cancel_check, **kwargs)
+    except TypeError as exc:
+        if "cancel_check" not in str(exc):
+            raise
+        return function(*args, **kwargs)
 
 
 def process_question(
@@ -52,7 +62,12 @@ def process_question(
                 question_row = connection.execute("SELECT conversation_id FROM questions WHERE id = ?", (question_id,)).fetchone()
             if question_row and question_row["conversation_id"]:
                 payload = payload.model_copy(update={"conversation_id": question_row["conversation_id"]})
-        dependencies.complete_question(payload, question_id=question_id)
+        _invoke_cancelable(
+            dependencies.complete_question,
+            payload,
+            question_id=question_id,
+            cancel_check=lambda: dependencies.check_cancellation(job_id),
+        )
         dependencies.check_cancellation(job_id)
         progress_json, finished_at = dependencies.terminal_progress(
             job_id, processed_units=1, total_units=1, terminal_stage="completed"
@@ -95,6 +110,7 @@ def process_index_update(
     now = dependencies.now_factory
     timestamp = now()
     try:
+        dependencies.check_cancellation(job_id)
         payload = json.loads(payload_json or "{}")
         target_type = str(payload.get("target_type", ""))
         target_id = str(payload.get("target_id", ""))
@@ -106,7 +122,11 @@ def process_index_update(
                 (timestamp, timestamp, json.dumps({"processed_units": 0, "total_units": 1}), job_id),
             )
         if target_type == "analysis":
-            indexed = dependencies.reindex_analysis(target_id)
+            indexed = _invoke_cancelable(
+                dependencies.reindex_analysis,
+                target_id,
+                cancel_check=lambda: dependencies.check_cancellation(job_id),
+            )
             if not indexed and dependencies.model_config().get("enable_embeddings"):
                 raise RuntimeError("Индексация анализа не выполнена: embedding-модель недоступна.")
         else:
@@ -115,13 +135,19 @@ def process_index_update(
             if not row:
                 raise ValueError("Знание не найдено.")
             if row["active"]:
-                indexed = dependencies.store_knowledge_embedding(target_id, row["text"])
+                indexed = _invoke_cancelable(
+                    dependencies.store_knowledge_embedding,
+                    target_id,
+                    row["text"],
+                    cancel_check=lambda: dependencies.check_cancellation(job_id),
+                )
                 if not indexed and dependencies.model_config().get("enable_embeddings"):
                     raise RuntimeError("Индексация знания не выполнена: embedding-модель недоступна.")
             else:
                 with db() as connection:
                     connection.execute("DELETE FROM knowledge_embeddings WHERE knowledge_id = ?", (target_id,))
                     connection.execute("DELETE FROM search_chunks WHERE knowledge_id = ?", (target_id,))
+        dependencies.check_cancellation(job_id)
         timestamp = now()
         progress_json, finished_at = dependencies.terminal_progress(
             job_id, processed_units=1, total_units=1, terminal_stage="completed"
@@ -129,6 +155,15 @@ def process_index_update(
         with db() as connection:
             connection.execute(
                 "UPDATE jobs SET status = 'completed', stage = 'completed', progress = ?, finished_at = ?, updated_at = ? WHERE id = ?",
+                (progress_json, finished_at, finished_at, job_id),
+            )
+    except dependencies.cancelled_error:
+        progress_json, finished_at = dependencies.terminal_progress(
+            job_id, processed_units=0, total_units=1, terminal_stage="cancelled"
+        )
+        with db() as connection:
+            connection.execute(
+                "UPDATE jobs SET status = 'cancelled', stage = 'cancelled', progress = ?, finished_at = ?, updated_at = ? WHERE id = ?",
                 (progress_json, finished_at, finished_at, job_id),
             )
     except Exception as exc:

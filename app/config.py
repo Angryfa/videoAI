@@ -14,7 +14,10 @@ APP_CONFIG_PATH = ROOT / "config" / "app.json"
 
 
 def app_config() -> dict[str, Any]:
-    defaults: dict[str, Any] = {"auth_required": False, "design": "default", "max_active_jobs": 8}
+    # Authentication is the safe default for a fresh checkout.  A developer
+    # can still explicitly disable it in the local config when working on a
+    # throw-away instance, but a missing config must never expose the API.
+    defaults: dict[str, Any] = {"auth_required": True, "design": "default", "max_active_jobs": 8}
     try:
         with APP_CONFIG_PATH.open("r", encoding="utf-8") as config_file:
             loaded = json.load(config_file)
@@ -34,7 +37,8 @@ def model_config() -> dict[str, Any]:
         "segment_seconds": 30,
         "segment_overlap_seconds": 2,
         "max_frames_per_segment": 24,
-        "max_tokens": 1024,
+        "max_tokens": 3072,
+        "visual_retries": 1,
         "timeout_seconds": 900,
         "enable_transcription": True,
         "whisper_model": "mlx-community/whisper-large-v3-turbo",

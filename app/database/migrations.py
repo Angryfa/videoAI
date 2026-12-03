@@ -143,6 +143,44 @@ def upgrade_schema(connection: sqlite3.Connection, save_result_revision: SaveRes
     streamer_columns = {row[1] for row in connection.execute("PRAGMA table_info(streamers)").fetchall()}
     if "channels" not in streamer_columns:
         connection.execute("ALTER TABLE streamers ADD COLUMN channels TEXT NOT NULL DEFAULT '[]'")
+    if "revision" not in streamer_columns:
+        connection.execute("ALTER TABLE streamers ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS streamer_revisions (
+            id TEXT PRIMARY KEY,
+            streamer_id TEXT NOT NULL,
+            revision INTEGER NOT NULL,
+            display_name TEXT NOT NULL,
+            aliases TEXT NOT NULL DEFAULT '[]',
+            channels TEXT NOT NULL DEFAULT '[]',
+            description TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(streamer_id) REFERENCES streamers(id)
+        )"""
+    )
+    existing_streamers = connection.execute(
+        "SELECT id, display_name, aliases, channels, description, revision, created_at FROM streamers"
+    ).fetchall()
+    for streamer in existing_streamers:
+        if not connection.execute(
+            "SELECT 1 FROM streamer_revisions WHERE streamer_id = ? AND revision = ?",
+            (streamer["id"], streamer["revision"]),
+        ).fetchone():
+            connection.execute(
+                """INSERT INTO streamer_revisions
+                   (id, streamer_id, revision, display_name, aliases, channels, description, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    str(uuid.uuid4()),
+                    streamer["id"],
+                    streamer["revision"],
+                    streamer["display_name"],
+                    streamer["aliases"],
+                    streamer["channels"],
+                    streamer["description"],
+                    streamer["created_at"],
+                ),
+            )
 
     question_columns = {row[1] for row in connection.execute("PRAGMA table_info(questions)").fetchall()}
     question_migrations = {
@@ -151,12 +189,32 @@ def upgrade_schema(connection: sqlite3.Connection, save_result_revision: SaveRes
         "coverage": "ALTER TABLE questions ADD COLUMN coverage TEXT NOT NULL DEFAULT 'unknown'",
         "insufficient_evidence": "ALTER TABLE questions ADD COLUMN insufficient_evidence INTEGER NOT NULL DEFAULT 0",
         "warnings": "ALTER TABLE questions ADD COLUMN warnings TEXT NOT NULL DEFAULT '[]'",
+        "review_status": "ALTER TABLE questions ADD COLUMN review_status TEXT NOT NULL DEFAULT 'unreviewed'",
         "revision": "ALTER TABLE questions ADD COLUMN revision INTEGER NOT NULL DEFAULT 1",
         "image_asset_ids": "ALTER TABLE questions ADD COLUMN image_asset_ids TEXT NOT NULL DEFAULT '[]'",
+        "mode": "ALTER TABLE questions ADD COLUMN mode TEXT NOT NULL DEFAULT 'knowledge'",
+        "profile_id": "ALTER TABLE questions ADD COLUMN profile_id TEXT",
+        "profile_revision": "ALTER TABLE questions ADD COLUMN profile_revision INTEGER",
+        "scope_json": "ALTER TABLE questions ADD COLUMN scope_json TEXT NOT NULL DEFAULT '{}'",
     }
     for column, statement in question_migrations.items():
         if column not in question_columns:
             connection.execute(statement)
+
+    feedback_columns = {row[1] for row in connection.execute("PRAGMA table_info(feedback)").fetchall()}
+    for column, definition in (("author_id", "TEXT"), ("target_revision", "INTEGER"), ("snapshot_json", "TEXT")):
+        if column not in feedback_columns:
+            connection.execute(f"ALTER TABLE feedback ADD COLUMN {column} {definition}")
+
+    # Apply the last feedback state to answers when upgrading a database that
+    # predates the questions.review_status column.
+    for feedback in connection.execute(
+        """SELECT target_id, action FROM feedback
+           WHERE target_type = 'answer' ORDER BY created_at ASC, id ASC"""
+    ).fetchall():
+        state = {"confirm": "confirmed", "reject": "rejected", "correct": "corrected"}.get(feedback["action"])
+        if state:
+            connection.execute("UPDATE questions SET review_status = ? WHERE id = ?", (state, feedback["target_id"]))
 
     for table in ("segments", "events"):
         columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})").fetchall()}
@@ -167,11 +225,79 @@ def upgrade_schema(connection: sqlite3.Connection, save_result_revision: SaveRes
     job_migrations = {
         "question_id": "ALTER TABLE jobs ADD COLUMN question_id TEXT",
         "payload_json": "ALTER TABLE jobs ADD COLUMN payload_json TEXT NOT NULL DEFAULT '{}'",
+        "dedupe_key": "ALTER TABLE jobs ADD COLUMN dedupe_key TEXT",
         "cancel_requested": "ALTER TABLE jobs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0",
     }
     for column, statement in job_migrations.items():
         if column not in job_columns:
             connection.execute(statement)
+
+    # A retry is a new attempt of the same logical resource, not a second
+    # active resource.  Backfill a stable key for old jobs before installing
+    # the partial unique index.  If an older database already contains two
+    # active attempts, keep the oldest one and make the duplicate terminal so
+    # startup remains safe and deterministic.
+    connection.execute(
+        "UPDATE jobs SET dedupe_key = 'analysis:' || analysis_id "
+        "WHERE dedupe_key IS NULL AND analysis_id IS NOT NULL"
+    )
+    connection.execute(
+        "UPDATE jobs SET dedupe_key = 'question:' || question_id "
+        "WHERE dedupe_key IS NULL AND question_id IS NOT NULL"
+    )
+    duplicate_active_jobs = connection.execute(
+        """SELECT dedupe_key FROM jobs
+           WHERE dedupe_key IS NOT NULL AND status IN ('queued', 'running')
+           GROUP BY dedupe_key HAVING COUNT(*) > 1"""
+    ).fetchall()
+    for duplicate in duplicate_active_jobs:
+        rows = connection.execute(
+            """SELECT id FROM jobs
+               WHERE dedupe_key = ? AND status IN ('queued', 'running')
+               ORDER BY created_at ASC, id ASC""",
+            (duplicate["dedupe_key"],),
+        ).fetchall()
+        for extra in rows[1:]:
+            connection.execute(
+                """UPDATE jobs SET status = 'failed', stage = 'failed',
+                   error = COALESCE(error, 'Повторное активное задание объединено.'),
+                   finished_at = COALESCE(finished_at, updated_at), updated_at = updated_at
+                   WHERE id = ?""",
+                (extra["id"],),
+            )
+
+    # Older retries could insert several rows with revision=1.  Preserve all
+    # information in the history, but assign later duplicates the next free
+    # revision number so the invariant can be enforced without data loss.
+    duplicate_revisions = connection.execute(
+        """SELECT analysis_id, revision FROM analysis_revisions
+           GROUP BY analysis_id, revision HAVING COUNT(*) > 1"""
+    ).fetchall()
+    for duplicate in duplicate_revisions:
+        rows = connection.execute(
+            """SELECT id FROM analysis_revisions
+               WHERE analysis_id = ? AND revision = ?
+               ORDER BY created_at ASC, id ASC""",
+            (duplicate["analysis_id"], duplicate["revision"]),
+        ).fetchall()
+        next_revision = connection.execute(
+            "SELECT COALESCE(MAX(revision), 0) + 1 FROM analysis_revisions WHERE analysis_id = ?",
+            (duplicate["analysis_id"],),
+        ).fetchone()[0]
+        for extra in rows[1:]:
+            connection.execute(
+                "UPDATE analysis_revisions SET revision = ? WHERE id = ?",
+                (next_revision, extra["id"]),
+            )
+            next_revision += 1
+    connection.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_analysis_revisions_analysis_revision "
+        "ON analysis_revisions(analysis_id, revision)"
+    )
+    connection.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_active_dedupe ON jobs(dedupe_key) "
+        "WHERE dedupe_key IS NOT NULL AND status IN ('queued', 'running')"
+    )
 
     # Remove only orphaned dialog shells left by the former background
     # question flow; dialogs containing at least one question are kept.
@@ -191,6 +317,22 @@ def upgrade_schema(connection: sqlite3.Connection, save_result_revision: SaveRes
     for column, definition in (("author_id", "TEXT"), ("valid_from", "TEXT"), ("valid_to", "TEXT")):
         if column not in knowledge_revision_columns:
             connection.execute(f"ALTER TABLE knowledge_revisions ADD COLUMN {column} {definition}")
+
+    idempotency_columns = {row[1] for row in connection.execute("PRAGMA table_info(idempotency_keys)").fetchall()}
+    if "state" not in idempotency_columns:
+        connection.execute("ALTER TABLE idempotency_keys ADD COLUMN state TEXT NOT NULL DEFAULT 'completed'")
+    if "updated_at" not in idempotency_columns:
+        connection.execute("ALTER TABLE idempotency_keys ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''")
+    connection.execute(
+        "UPDATE idempotency_keys SET updated_at = created_at WHERE updated_at = '' OR updated_at IS NULL"
+    )
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS worker_leases (
+            name TEXT PRIMARY KEY,
+            owner_id TEXT NOT NULL,
+            heartbeat_at TEXT NOT NULL
+        )"""
+    )
 
     existing_profiles = connection.execute(
         "SELECT id, name, instructions, categories, language, revision, created_at FROM profiles"

@@ -20,8 +20,20 @@ def create_schema(connection: sqlite3.Connection) -> None:
             aliases TEXT NOT NULL DEFAULT '[]',
             channels TEXT NOT NULL DEFAULT '[]',
             description TEXT NOT NULL DEFAULT '',
+            revision INTEGER NOT NULL DEFAULT 1,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS streamer_revisions (
+            id TEXT PRIMARY KEY,
+            streamer_id TEXT NOT NULL,
+            revision INTEGER NOT NULL,
+            display_name TEXT NOT NULL,
+            aliases TEXT NOT NULL DEFAULT '[]',
+            channels TEXT NOT NULL DEFAULT '[]',
+            description TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(streamer_id) REFERENCES streamers(id)
         );
         CREATE TABLE IF NOT EXISTS profiles (
             id TEXT PRIMARY KEY,
@@ -113,12 +125,17 @@ def create_schema(connection: sqlite3.Connection) -> None:
             question TEXT NOT NULL,
             answer TEXT,
             image_asset_ids TEXT NOT NULL DEFAULT '[]',
+            mode TEXT NOT NULL DEFAULT 'knowledge',
+            profile_id TEXT,
+            profile_revision INTEGER,
+            scope_json TEXT NOT NULL DEFAULT '{}',
             revision INTEGER NOT NULL DEFAULT 1,
             source_ids TEXT NOT NULL DEFAULT '[]',
             sources TEXT NOT NULL DEFAULT '[]',
             coverage TEXT NOT NULL DEFAULT 'unknown',
             insufficient_evidence INTEGER NOT NULL DEFAULT 0,
             warnings TEXT NOT NULL DEFAULT '[]',
+            review_status TEXT NOT NULL DEFAULT 'unreviewed',
             status TEXT NOT NULL,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
@@ -134,8 +151,15 @@ def create_schema(connection: sqlite3.Connection) -> None:
             endpoint TEXT NOT NULL,
             request_hash TEXT NOT NULL,
             response_json TEXT NOT NULL,
+            state TEXT NOT NULL DEFAULT 'completed',
             created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (key, endpoint)
+        );
+        CREATE TABLE IF NOT EXISTS worker_leases (
+            name TEXT PRIMARY KEY,
+            owner_id TEXT NOT NULL,
+            heartbeat_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS jobs (
             id TEXT PRIMARY KEY,
@@ -143,6 +167,7 @@ def create_schema(connection: sqlite3.Connection) -> None:
             analysis_id TEXT,
             question_id TEXT,
             payload_json TEXT NOT NULL DEFAULT '{}',
+            dedupe_key TEXT,
             cancel_requested INTEGER NOT NULL DEFAULT 0,
             status TEXT NOT NULL,
             stage TEXT NOT NULL DEFAULT 'queued',
@@ -163,7 +188,10 @@ def create_schema(connection: sqlite3.Connection) -> None:
             corrected_value TEXT,
             comment TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'completed'
+            status TEXT NOT NULL DEFAULT 'completed',
+            author_id TEXT,
+            target_revision INTEGER,
+            snapshot_json TEXT
         );
         CREATE TABLE IF NOT EXISTS users (
             id TEXT PRIMARY KEY,

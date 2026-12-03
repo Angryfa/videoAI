@@ -15,6 +15,7 @@ class StreamerCreate(BaseModel):
 
 
 class StreamerUpdate(BaseModel):
+    expected_revision: Optional[int] = Field(default=None, ge=1)
     display_name: Optional[str] = None
     aliases: Optional[list[str]] = None
     channels: Optional[list[str]] = None

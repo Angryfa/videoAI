@@ -32,13 +32,26 @@ def ensure_configured_admin(deps: LifecycleDependencies) -> None:
     settings = deps.app_config()
     # Environment variables take precedence so credentials never need to be
     # committed to a repository. JSON remains a convenient local fallback.
-    username = str(os.environ.get("ADMIN_USERNAME") or settings.get("admin_username") or "Admin")
-    password = str(os.environ.get("ADMIN_PASSWORD") or settings.get("admin_password") or "qwerty")
-    if not username or not password:
-        return
+    configured_username = os.environ.get("ADMIN_USERNAME", settings.get("admin_username"))
+    configured_password = os.environ.get("ADMIN_PASSWORD", settings.get("admin_password"))
+    username = str(configured_username).strip() if configured_username is not None else ""
+    password = str(configured_password) if configured_password is not None else ""
     timestamp = deps.now_factory()
     with deps.db_factory() as connection:
         deps.upgrade_schema(connection, save_result_revision=deps.save_result_revision)
+        # An already provisioned database can continue to start without
+        # repeating credentials.  A fresh database must be configured
+        # explicitly instead of silently receiving a well-known password.
+        if not username or not password:
+            existing_admin = connection.execute(
+                "SELECT 1 FROM users WHERE role = 'admin' LIMIT 1"
+            ).fetchone()
+            if existing_admin:
+                return
+            raise RuntimeError(
+                "Не настроены учётные данные администратора. "
+                "Укажите ADMIN_USERNAME и ADMIN_PASSWORD или admin_username/admin_password в config/app.json."
+            )
         exists = connection.execute(
             "SELECT 1 FROM users WHERE username = ?", (username,)
         ).fetchone()

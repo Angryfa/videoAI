@@ -10,6 +10,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Optional
 
+from app.services.media import frame_sampling_interval
+
 
 @dataclass(frozen=True)
 class AnalysisDependencies:
@@ -29,8 +31,186 @@ class AnalysisDependencies:
     parse_freeform_events: Callable[[str], list[dict[str, Any]]]
     run_yamnet: Callable[..., Optional[list[dict[str, Any]]]]
     normalize_audio_events: Callable[[Optional[list[dict[str, Any]]], dict[str, Any], Optional[float]], list[dict[str, Any]]]
-    reindex_analysis: Callable[[str], bool]
+    reindex_analysis: Callable[..., bool]
     cancelled_error: type[BaseException]
+
+
+def _invoke_cancelable(function: Callable[..., Any], *args: Any, cancel_check: Callable[[], None], **kwargs: Any) -> Any:
+    """Call an injected callback while keeping older test adapters usable."""
+    try:
+        return function(*args, cancel_check=cancel_check, **kwargs)
+    except TypeError as exc:
+        if "cancel_check" not in str(exc):
+            raise
+        return function(*args, **kwargs)
+
+
+def _upsert_segments(
+    connection: sqlite3.Connection,
+    analysis_id: str,
+    kind: str,
+    values: list[dict[str, Any]],
+    timestamp: str,
+    language: Optional[str],
+) -> None:
+    """Replace a segment set while retaining IDs for matching ordinal slots."""
+    existing = connection.execute(
+        "SELECT id FROM segments WHERE analysis_id = ? AND kind = ? ORDER BY created_at ASC, id ASC",
+        (analysis_id, kind),
+    ).fetchall()
+    kept_ids: list[str] = []
+    for index, value in enumerate(values):
+        segment_id = existing[index]["id"] if index < len(existing) else str(uuid.uuid4())
+        kept_ids.append(segment_id)
+        fields = (
+            value.get("start_sec"), value.get("end_sec"), value.get("text", ""), language,
+            timestamp, segment_id, analysis_id,
+        )
+        if index < len(existing):
+            connection.execute(
+                """UPDATE segments SET start_sec = ?, end_sec = ?, text = ?, language = ?, updated_at = ?
+                   WHERE id = ? AND analysis_id = ?""",
+                fields,
+            )
+        else:
+            connection.execute(
+                """INSERT INTO segments
+                   (id, analysis_id, kind, start_sec, end_sec, text, language,
+                    speaker_id, evidence_kind, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'speech', ?, ?)""",
+                (segment_id, analysis_id, kind, value.get("start_sec"), value.get("end_sec"), value.get("text", ""), language, timestamp, timestamp),
+            )
+    if kept_ids:
+        placeholders = ",".join("?" for _ in kept_ids)
+        connection.execute(
+            f"DELETE FROM segments WHERE analysis_id = ? AND kind = ? AND id NOT IN ({placeholders})",
+            (analysis_id, kind, *kept_ids),
+        )
+    else:
+        connection.execute("DELETE FROM segments WHERE analysis_id = ? AND kind = ?", (analysis_id, kind))
+
+
+def _upsert_events(
+    connection: sqlite3.Connection,
+    analysis_id: str,
+    evidence_kind: str,
+    values: list[dict[str, Any]],
+    timestamp: str,
+) -> None:
+    """Replace one event family while retaining stable evidence IDs."""
+    existing = connection.execute(
+        """SELECT id FROM events WHERE analysis_id = ? AND evidence_kind = ?
+           ORDER BY created_at ASC, id ASC""",
+        (analysis_id, evidence_kind),
+    ).fetchall()
+    kept_ids: list[str] = []
+    for index, event in enumerate(values):
+        event_id = existing[index]["id"] if index < len(existing) else str(uuid.uuid4())
+        kept_ids.append(event_id)
+        if index < len(existing):
+            connection.execute(
+                """UPDATE events SET category = ?, label = ?, start_sec = ?, end_sec = ?,
+                   score = ?, details = ?, updated_at = ? WHERE id = ? AND analysis_id = ?""",
+                (
+                    event.get("category", "visual"), event.get("label", "unknown"),
+                    event.get("start_sec"), event.get("end_sec"), event.get("score"),
+                    event.get("details", "{}"), timestamp, event_id, analysis_id,
+                ),
+            )
+        else:
+            connection.execute(
+                """INSERT INTO events
+                   (id, analysis_id, category, label, start_sec, end_sec,
+                    score, evidence_kind, details, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    event_id, analysis_id, event.get("category", "visual"), event.get("label", "unknown"),
+                    event.get("start_sec"), event.get("end_sec"), event.get("score"), evidence_kind,
+                    event.get("details", "{}"), timestamp, timestamp,
+                ),
+            )
+    if kept_ids:
+        placeholders = ",".join("?" for _ in kept_ids)
+        connection.execute(
+            f"DELETE FROM events WHERE analysis_id = ? AND evidence_kind = ? AND id NOT IN ({placeholders})",
+            (analysis_id, evidence_kind, *kept_ids),
+        )
+    else:
+        connection.execute("DELETE FROM events WHERE analysis_id = ? AND evidence_kind = ?", (analysis_id, evidence_kind))
+
+
+def _normalized_text(value: Any) -> str:
+    """Normalize text for conservative provenance checks."""
+    return " ".join(str(value or "").casefold().split())
+
+
+def _verify_speech_quotes(
+    quotes: list[dict[str, Any]],
+    transcript: str,
+    transcript_segments: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """Keep only visual quotes that have a matching Whisper transcript basis."""
+    speech_parts = [transcript]
+    speech_parts.extend(str(item.get("text", "")) for item in transcript_segments)
+    speech_text = _normalized_text(" ".join(speech_parts))
+    verified: list[dict[str, Any]] = []
+    rejected = 0
+    for quote in quotes:
+        text = str(quote.get("text", "")).strip()
+        normalized = _normalized_text(text)
+        # A one-character match is too weak to establish provenance.
+        if not normalized or len(normalized) < 3 or normalized not in speech_text:
+            rejected += 1
+            continue
+        verified.append({
+            "start_sec": quote.get("start_sec"),
+            "end_sec": quote.get("end_sec"),
+            "text": text,
+            "source": "whisper",
+            "evidence_kind": "speech",
+        })
+    return verified, rejected
+
+
+def _synthesize_multimodal_result(
+    visual_result: dict[str, Any],
+    transcript: str,
+    transcript_segments: list[dict[str, Any]],
+    audio_events: list[dict[str, Any]],
+    *,
+    audio_available: bool,
+    audio_enabled: bool,
+) -> dict[str, Any]:
+    """Build a provenance-preserving synthesis result without inventing facts."""
+    result = dict(visual_result)
+    result["synthesis"] = {
+        "status": "completed",
+        "method": "evidence_merge_v1",
+        "sources": ["qwen_visual", "whisper", "yamnet"],
+    }
+    result["evidence"] = {
+        "visual": {
+            "observations": list(result.get("observations", [])),
+            "events": list(result.get("events", [])),
+            "screen_text": list(result.get("screen_text", [])),
+            "interpretations": list(result.get("interpretations", [])),
+        },
+        "speech": {
+            "status": "available" if transcript else ("no_speech" if audio_available else "not_applicable"),
+            "transcript": transcript,
+            "segments": list(transcript_segments),
+        },
+        "audio": {
+            "status": "completed" if audio_enabled and audio_available else ("not_applicable" if not audio_available else "disabled"),
+            "events": list(audio_events),
+        },
+    }
+    result["provenance"] = {
+        "visual": {"provider": "qwen_visual", "count": len(result.get("observations", [])) + len(result.get("events", []))},
+        "speech": {"provider": "whisper", "count": len(transcript_segments) or (1 if transcript else 0)},
+        "audio": {"provider": "yamnet", "count": len(audio_events)},
+    }
+    return result
 
 
 def process_asset(
@@ -61,26 +241,69 @@ def process_asset(
         asset = connection.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
         if not asset:
             return
-        analysis = connection.execute("SELECT profile_id FROM analyses WHERE id = ?", (analysis_id,)).fetchone()
+        analysis = connection.execute(
+            "SELECT profile_id, profile_revision, processing_config, model_id, model_revision FROM analyses WHERE id = ?",
+            (analysis_id,),
+        ).fetchone()
         profile = None
+        snapshot_error: Optional[str] = None
         if analysis and analysis["profile_id"]:
-            profile = connection.execute("SELECT * FROM profiles WHERE id = ?", (analysis["profile_id"],)).fetchone()
+            if analysis["profile_revision"] is None:
+                # Legacy rows created before profile snapshots are kept
+                # runnable; new rows always contain profile_revision.
+                profile = connection.execute(
+                    "SELECT * FROM profiles WHERE id = ?", (analysis["profile_id"],)
+                ).fetchone()
+                if not profile:
+                    snapshot_error = "Профиль задания не найден."
+            else:
+                profile = connection.execute(
+                    "SELECT * FROM profile_revisions WHERE profile_id = ? AND revision = ?",
+                    (analysis["profile_id"], analysis["profile_revision"]),
+                ).fetchone()
+                if not profile:
+                    snapshot_error = "Зафиксированная версия профиля задания не найдена."
         timestamp = now()
         video_path = asset["path"]
         media_type = asset["media_type"]
         title = asset["title"]
-        processing_settings = model_config()
+        try:
+            processing_settings = json.loads(analysis["processing_config"] or "{}") if analysis else {}
+        except (TypeError, json.JSONDecodeError):
+            processing_settings = {}
+            snapshot_error = snapshot_error or "Снимок конфигурации задания повреждён."
+        # Analyses created before snapshot support may have an empty config;
+        # keep them runnable, while all new jobs persist the effective config.
+        if not isinstance(processing_settings, dict) or not processing_settings:
+            processing_settings = model_config()
         segment_seconds = max(1.0, float(processing_settings.get("segment_seconds", 30)))
         segment_count = max(1, math.ceil(float(asset["duration_sec"] or 0) / segment_seconds)) if media_type.startswith("video/") else 1
-        total_units = 5 + segment_count
+        visual_settings = dict(processing_settings)
+        if media_type.startswith("video/"):
+            effective_frame_interval = frame_sampling_interval(processing_settings)
+            visual_settings["fps"] = round(1.0 / effective_frame_interval, 6)
+            visual_settings["effective_frame_interval_seconds"] = effective_frame_interval
+            visual_settings["effective_frame_fps"] = visual_settings["fps"]
+            processing_settings["effective_frame_interval_seconds"] = effective_frame_interval
+            processing_settings["effective_frame_fps"] = visual_settings["fps"]
+        # validation, preprocessing, transcription, vision, audio, synthesis, indexing
+        total_units = 6 + segment_count
         connection.execute("UPDATE analyses SET status = 'running', updated_at = ? WHERE id = ?", (timestamp, analysis_id))
+        connection.execute(
+            "UPDATE analyses SET processing_config = ? WHERE id = ?",
+            (json.dumps(processing_settings, ensure_ascii=False), analysis_id),
+        )
         connection.execute("UPDATE assets SET status = 'processing' WHERE id = ?", (asset_id,))
         connection.execute(
             "UPDATE jobs SET status = 'running', stage = 'validation', started_at = COALESCE(started_at, ?), updated_at = ?, progress = ? WHERE id = ? AND status = 'queued'",
             (timestamp, timestamp, json.dumps({"processed_units": 0, "total_units": total_units}), job_id),
         )
         profile_instructions = profile["instructions"] if profile else ""
-        profile_categories = json.loads(profile["categories"]) if profile else []
+        try:
+            profile_categories = json.loads(profile["categories"]) if profile else []
+        except (TypeError, json.JSONDecodeError) as exc:
+            snapshot_error = snapshot_error or "Снимок профиля задания повреждён."
+            profile_categories = []
 
     # The running status is committed before a potentially long model call.
     summary = f"Материал «{title}» принят. Модельный анализ пока не подключён."
@@ -102,172 +325,228 @@ def process_asset(
         "warnings": [],
     }
     warnings: list[str] = []
+    stage_results: dict[str, dict[str, Any]] = {}
+    current_stage = "validation"
+
+    def mark_stage(stage: str, status: str, code: str, message: Optional[str] = None) -> None:
+        value: dict[str, Any] = {"status": status, "code": code}
+        if message:
+            value["message"] = message
+        stage_results[stage] = value
+
     try:
+        if snapshot_error:
+            raise RuntimeError(snapshot_error)
         check_cancellation(job_id)
+        mark_stage("validation", "success", "validated")
+        current_stage = "preprocessing"
         update_job(job_id, stage="preprocessing", processed_units=1, total_units=total_units)
         if media_type.startswith("video/"):
-            extract_analysis_frames(video_path, analysis_id, model_config())
+            frame_count = _invoke_cancelable(
+                extract_analysis_frames,
+                video_path,
+                analysis_id,
+                processing_settings,
+                cancel_check=lambda: check_cancellation(job_id),
+            )
+            if frame_count <= 0:
+                raise RuntimeError("Не удалось извлечь кадры из видео.")
+            mark_stage("preprocessing", "success", "frames_extracted", f"Сохранено кадров: {frame_count}.")
+        else:
+            mark_stage("preprocessing", "success", "image_ready")
+        current_stage = "transcription"
         update_job(job_id, stage="transcription", processed_units=2, total_units=total_units)
         check_cancellation(job_id)
         if settings := processing_settings:
             if media_type.startswith("video/") and settings.get("enable_transcription", True):
-                transcript = run_whisper_transcription(
-                    video_path,
-                    job_id,
-                    settings,
-                    heartbeat=model_heartbeat,
-                    segments_out=transcript_segments,
-                ) or ""
-                if not transcript:
-                    warnings.append("Whisper не вернул транскрипцию или в видео нет речи.")
+                if asset["has_audio"]:
+                    transcript = _invoke_cancelable(
+                        run_whisper_transcription,
+                        video_path,
+                        job_id,
+                        settings,
+                        heartbeat=model_heartbeat,
+                        cancel_check=lambda: check_cancellation(job_id),
+                        segments_out=transcript_segments,
+                    ) or ""
+                    if not transcript:
+                        warnings.append("Whisper не вернул транскрипцию или в видео нет речи.")
+                        mark_stage("transcription", "success", "no_speech")
+                    else:
+                        mark_stage("transcription", "success", "transcript_ready")
+                else:
+                    warnings.append("Аудиодорожка отсутствует: транскрипция не применялась.")
+                    mark_stage("transcription", "not_applicable", "no_audio")
+            elif media_type.startswith("video/"):
+                mark_stage("transcription", "not_applicable", "disabled")
+            else:
+                mark_stage("transcription", "not_applicable", "not_video")
+            current_stage = "vision"
             update_job(job_id, stage="vision", processed_units=3, total_units=total_units)
             check_cancellation(job_id)
-            visual_result = run_qwen_visual(
+            visual_result = _invoke_cancelable(
+                run_qwen_visual,
                 video_path,
                 job_id,
                 profile_instructions,
                 profile_categories,
-                settings=settings,
+                settings=visual_settings,
                 heartbeat=model_heartbeat,
+                cancel_check=lambda: check_cancellation(job_id),
                 media_type=media_type,
             )
-            if visual_result is not None:
-                parsed_visual_result = parse_qwen_visual_result(visual_result)
-                if parsed_visual_result is None:
-                    structured_result = {
-                        **structured_result,
-                        "parse_status": "invalid",
-                        "raw_text": visual_result[:20000],
-                    }
-                    summary = visual_result
-                    # Preserve legacy free-form output as searchable visual events.
-                    visual_events = parse_freeform_events(visual_result)
-                    warnings.append("Qwen вернул свободный текст: структурированный результат не подтверждён схемой.")
-                else:
-                    structured_result = parsed_visual_result
-                    summary = parsed_visual_result["summary"] or visual_result
-                    for event in parsed_visual_result.get("events", []):
-                        label = str(event.get("label", "")).strip()
-                        start = event.get("start_sec")
-                        end = event.get("end_sec")
-                        if not label or start is None or end is None:
-                            continue
-                        visual_events.append({
-                            "start_sec": float(start),
-                            "end_sec": float(end),
-                            "label": label,
-                            "source_text": str(event.get("text") or label),
-                            "category": "visual",
-                            "evidence_kind": "visual",
-                        })
-                    for field, category, evidence_kind, label_key in (
-                        ("observations", "observation", "visual", "text"),
-                        ("screen_text", "screen_text", "visual", "text"),
-                        ("interpretations", "interpretation", "interpretation", "text"),
-                    ):
-                        for item in parsed_visual_result.get(field, []):
-                            label = str(item.get(label_key, "")).strip()
-                            if not label:
-                                continue
-                            start = item.get("start_sec")
-                            end = item.get("end_sec")
-                            if start is not None and end is not None:
-                                start, end = float(start), float(end)
-                            else:
-                                start, end = None, None
-                            visual_events.append({
-                                "start_sec": start,
-                                "end_sec": end,
-                                "label": label,
-                                "source_text": label,
-                                "category": category,
-                                "evidence_kind": evidence_kind,
-                                "certainty": item.get("certainty"),
-                                "basis": item.get("basis"),
-                            })
-                    for item in parsed_visual_result.get("quotes", []):
-                        text_value = str(item.get("text", "")).strip()
-                        if text_value:
-                            quote_segments.append({
-                                "text": text_value,
-                                "start_sec": item.get("start_sec"),
-                                "end_sec": item.get("end_sec"),
-                            })
-            else:
-                warnings.append("Qwen не настроен или не смог завершить запуск MLX-VLM.")
+            if visual_result is None:
+                raise RuntimeError("Визуальная модель не вернула результат.")
+            parsed_visual_result = parse_qwen_visual_result(
+                visual_result,
+                duration_sec=float(asset["duration_sec"] or 0) if media_type.startswith("video/") else None,
+                is_image=media_type.startswith("image/"),
+            )
+            if parsed_visual_result is None:
+                structured_result["parse_status"] = "invalid"
+                structured_result["parse_diagnostics"] = {
+                    "reason": "json_or_timestamps_invalid",
+                    "retry_count": int(visual_settings.get("visual_retries", 1)),
+                    "response_excerpt": str(visual_result).strip()[-2000:],
+                }
+                raise RuntimeError("Визуальная модель вернула невалидный JSON или недопустимые таймкоды.")
+            mark_stage("vision", "success", "visual_result_ready")
+            structured_result = parsed_visual_result
+            for visual_warning in parsed_visual_result.get("warnings", []):
+                if visual_warning not in warnings:
+                    warnings.append(visual_warning)
+            if media_type.startswith("video/"):
+                structured_result["frame_sampling"] = {
+                    "interval_seconds": visual_settings["effective_frame_interval_seconds"],
+                    "fps": visual_settings["effective_frame_fps"],
+                    "max_frames_per_segment": int(settings.get("max_frames_per_segment", 24)),
+                }
+            summary = parsed_visual_result["summary"] or visual_result
+            for event in parsed_visual_result.get("events", []):
+                label = str(event.get("label", "")).strip()
+                start = event.get("start_sec")
+                end = event.get("end_sec")
+                if not label or start is None or end is None:
+                    continue
+                visual_events.append({
+                    "start_sec": float(start),
+                    "end_sec": float(end),
+                    "label": label,
+                    "source_text": str(event.get("text") or label),
+                    "category": "visual",
+                    "evidence_kind": "visual",
+                })
+            for field, category, evidence_kind, label_key in (
+                ("observations", "observation", "visual", "text"),
+                ("screen_text", "screen_text", "visual", "text"),
+                ("interpretations", "interpretation", "interpretation", "text"),
+            ):
+                for item in parsed_visual_result.get(field, []):
+                    label = str(item.get(label_key, "")).strip()
+                    if not label:
+                        continue
+                    start = item.get("start_sec")
+                    end = item.get("end_sec")
+                    if start is not None and end is not None:
+                        start, end = float(start), float(end)
+                    else:
+                        start, end = None, None
+                    visual_events.append({
+                        "start_sec": start,
+                        "end_sec": end,
+                        "label": label,
+                        "source_text": label,
+                        "category": category,
+                        "evidence_kind": evidence_kind,
+                        "certainty": item.get("certainty"),
+                        "basis": item.get("basis"),
+                    })
+            for item in parsed_visual_result.get("quotes", []):
+                text_value = str(item.get("text", "")).strip()
+                if text_value:
+                    quote_segments.append({
+                        "text": text_value,
+                        "start_sec": item.get("start_sec"),
+                        "end_sec": item.get("end_sec"),
+                    })
+            current_stage = "audio_events"
             if media_type.startswith("video/"):
                 update_job(job_id, stage="audio_events", processed_units=3 + segment_count, total_units=total_units)
                 check_cancellation(job_id)
                 if not asset["has_audio"]:
                     warnings.append("Аудиодорожка отсутствует: звуковой анализ не применялся.")
+                    mark_stage("audio_events", "not_applicable", "no_audio")
                 elif settings.get("enable_audio_events", False):
-                    raw_audio_events = run_yamnet_events(video_path, settings, job_id, heartbeat=model_heartbeat) or []
+                    raw_audio_events = _invoke_cancelable(
+                        run_yamnet_events,
+                        video_path,
+                        settings,
+                        job_id,
+                        heartbeat=model_heartbeat,
+                        cancel_check=lambda: check_cancellation(job_id),
+                    )
+                    if raw_audio_events is None:
+                        raise RuntimeError("YAMNet не вернул результат звукового анализа.")
                     audio_events = normalize_audio_events(raw_audio_events, settings, float(asset["duration_sec"] or 0))
                     if not audio_events:
                         warnings.append("YAMNet не обнаружил настроенных звуковых событий выше порога.")
-        update_job(job_id, stage="indexing", processed_units=4 + segment_count, total_units=total_units)
+                        mark_stage("audio_events", "success", "no_events")
+                    else:
+                        mark_stage("audio_events", "success", "events_ready")
+                else:
+                    mark_stage("audio_events", "not_applicable", "disabled")
+            else:
+                mark_stage("audio_events", "not_applicable", "not_video")
+        # Synthesis is deliberately deterministic: it combines only persisted
+        # outputs and records their provenance.  It must not turn visual model
+        # guesses into speech or silently discard a failed source.
+        verified_quotes, rejected_quotes = _verify_speech_quotes(
+            quote_segments,
+            transcript,
+            transcript_segments,
+        )
+        if rejected_quotes:
+            warnings.append(
+                f"Исключено неподтверждённых речевых цитат: {rejected_quotes}. "
+                "У них не найдено совпадение в транскрипции Whisper."
+            )
+        structured_result["quotes"] = verified_quotes
+        quote_segments = verified_quotes
+        update_job(job_id, stage="synthesis", processed_units=4 + segment_count, total_units=total_units)
+        check_cancellation(job_id)
+        structured_result = _synthesize_multimodal_result(
+            structured_result,
+            transcript,
+            transcript_segments,
+            audio_events,
+            audio_available=bool(asset["has_audio"]),
+            audio_enabled=bool(processing_settings.get("enable_audio_events", False)),
+        )
+        mark_stage("synthesis", "success", "evidence_merged")
+        structured_result["stage_results"] = stage_results
+        current_stage = "indexing"
+        update_job(job_id, stage="indexing", processed_units=5 + segment_count, total_units=total_units)
         check_cancellation(job_id)
         timestamp = now()
         with db() as connection:
-            connection.execute("DELETE FROM segments WHERE analysis_id = ? AND kind IN ('transcript', 'quote')", (analysis_id,))
-            if transcript:
-                segment_rows = transcript_segments or [{"text": transcript, "start_sec": None, "end_sec": None}]
-                for segment in segment_rows:
-                    connection.execute(
-                        """INSERT INTO segments
-                           (id, analysis_id, kind, start_sec, end_sec, text, language,
-                            speaker_id, evidence_kind, created_at, updated_at)
-                           VALUES (?, ?, 'transcript', ?, ?, ?, ?, NULL,
-                                   'speech', ?, ?)""",
-                        (
-                            str(uuid.uuid4()),
-                            analysis_id,
-                            segment.get("start_sec"),
-                            segment.get("end_sec"),
-                            segment["text"],
-                            str(settings.get("whisper_language", "ru")) if media_type.startswith("video/") else None,
-                            timestamp,
-                            timestamp,
-                        ),
-                    )
-            for quote in quote_segments:
-                connection.execute(
-                    """INSERT INTO segments
-                       (id, analysis_id, kind, start_sec, end_sec, text, language,
-                        speaker_id, evidence_kind, created_at, updated_at)
-                       VALUES (?, ?, 'quote', ?, ?, ?, ?, NULL, 'speech', ?, ?)""",
-                    (
-                        str(uuid.uuid4()),
-                        analysis_id,
-                        quote.get("start_sec"),
-                        quote.get("end_sec"),
-                        quote["text"],
-                        str(settings.get("whisper_language", "ru")),
-                        timestamp,
-                        timestamp,
-                    ),
-                )
-            connection.execute("DELETE FROM events WHERE analysis_id = ? AND evidence_kind = 'audio_event'", (analysis_id,))
+            language = str(settings.get("whisper_language", "ru")) if media_type.startswith("video/") else None
+            transcript_rows = transcript_segments or ([{"text": transcript, "start_sec": None, "end_sec": None}] if transcript else [])
+            _upsert_segments(connection, analysis_id, "transcript", transcript_rows, timestamp, language)
+            _upsert_segments(connection, analysis_id, "quote", quote_segments, timestamp, language)
+
+            audio_rows: list[dict[str, Any]] = []
             for event in audio_events:
-                connection.execute(
-                    """INSERT INTO events
-                       (id, analysis_id, category, label, start_sec, end_sec,
-                        score, evidence_kind, details, created_at, updated_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, 'audio_event', ?, ?, ?)""",
-                    (
-                        str(uuid.uuid4()),
-                        analysis_id,
-                        str(event.get("category", "audio")),
-                        str(event.get("label", "unknown")),
-                        event.get("start_sec"),
-                        event.get("end_sec"),
-                        float(event.get("score", 0)),
-                        json.dumps(event, ensure_ascii=False),
-                        timestamp,
-                        timestamp,
-                    ),
-                )
-            connection.execute("DELETE FROM events WHERE analysis_id = ? AND evidence_kind IN ('visual', 'interpretation')", (analysis_id,))
+                audio_rows.append({
+                    "category": str(event.get("category", "audio")),
+                    "label": str(event.get("label", "unknown")),
+                    "start_sec": event.get("start_sec"),
+                    "end_sec": event.get("end_sec"),
+                    "score": float(event.get("score", 0)),
+                    "details": json.dumps(event, ensure_ascii=False),
+                })
+            _upsert_events(connection, analysis_id, "audio_event", audio_rows, timestamp)
+
+            event_groups: dict[str, list[dict[str, Any]]] = {"visual": [], "interpretation": []}
             for event in visual_events:
                 frame_rows = []
                 if event.get("start_sec") is not None:
@@ -284,24 +563,17 @@ def process_asset(
                     details["certainty"] = event["certainty"]
                 if event.get("basis"):
                     details["basis"] = event["basis"]
-                connection.execute(
-                    """INSERT INTO events
-                       (id, analysis_id, category, label, start_sec, end_sec,
-                        score, evidence_kind, details, created_at, updated_at)
-                       VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)""",
-                    (
-                        str(uuid.uuid4()),
-                        analysis_id,
-                        event.get("category", "visual"),
-                        event["label"],
-                        event.get("start_sec"),
-                        event.get("end_sec"),
-                        event.get("evidence_kind", "visual"),
-                        json.dumps(details, ensure_ascii=False),
-                        timestamp,
-                        timestamp,
-                    ),
-                )
+                evidence_kind = event.get("evidence_kind", "visual")
+                event_groups.setdefault(evidence_kind, []).append({
+                    "category": event.get("category", "visual"),
+                    "label": event["label"],
+                    "start_sec": event.get("start_sec"),
+                    "end_sec": event.get("end_sec"),
+                    "score": None,
+                    "details": json.dumps(details, ensure_ascii=False),
+                })
+            for evidence_kind in ("visual", "interpretation"):
+                _upsert_events(connection, analysis_id, evidence_kind, event_groups.get(evidence_kind, []), timestamp)
             connection.execute(
                 "UPDATE analyses SET status = 'running', transcript = ?, summary = ?, structured_result = ?, audio_events = ?, warnings = ?, updated_at = ? WHERE id = ?",
                 (
@@ -314,26 +586,55 @@ def process_asset(
                     analysis_id,
                 ),
             )
-            connection.execute(
-                """INSERT INTO analysis_revisions
-                   (id, analysis_id, revision, summary, structured_result, transcript, audio_events,
-                    warnings, review_status, source, feedback_id, created_at)
-                   VALUES (?, ?, 1, ?, ?, ?, ?, ?, 'unreviewed', 'model', NULL, ?)""",
-                (
-                    str(uuid.uuid4()),
-                    analysis_id,
-                    summary,
-                    json.dumps(structured_result, ensure_ascii=False),
-                    transcript,
-                    json.dumps(audio_events, ensure_ascii=False),
-                    json.dumps(warnings, ensure_ascii=False),
-                    timestamp,
-                ),
+            revision_row = connection.execute(
+                """SELECT analysis_revisions.id, analysis_revisions.revision,
+                          analysis_revisions.source, analysis_revisions.review_status
+                   FROM analysis_revisions JOIN analyses ON analyses.id = analysis_revisions.analysis_id
+                   WHERE analysis_revisions.analysis_id = ? AND analysis_revisions.revision = analyses.revision""",
+                (analysis_id,),
+            ).fetchone()
+            revision = int(revision_row["revision"]) if revision_row else 1
+            if revision_row and not (revision_row["source"] == "model" and revision_row["review_status"] == "unreviewed"):
+                revision = int(connection.execute(
+                    "SELECT COALESCE(MAX(revision), 0) + 1 FROM analysis_revisions WHERE analysis_id = ?",
+                    (analysis_id,),
+                ).fetchone()[0])
+            revision_values = (
+                summary,
+                json.dumps(structured_result, ensure_ascii=False),
+                transcript,
+                json.dumps(audio_events, ensure_ascii=False),
+                json.dumps(warnings, ensure_ascii=False),
+                timestamp,
             )
+            if revision_row and revision == revision_row["revision"]:
+                connection.execute(
+                    """UPDATE analysis_revisions
+                       SET summary = ?, structured_result = ?, transcript = ?, audio_events = ?,
+                           warnings = ?, review_status = 'unreviewed', source = 'model', feedback_id = NULL,
+                           created_at = ? WHERE id = ?""",
+                    (*revision_values, revision_row["id"]),
+                )
+            else:
+                connection.execute(
+                    """INSERT INTO analysis_revisions
+                       (id, analysis_id, revision, summary, structured_result, transcript, audio_events,
+                        warnings, review_status, source, feedback_id, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unreviewed', 'model', NULL, ?)""",
+                    (str(uuid.uuid4()), analysis_id, revision, *revision_values),
+                )
+                connection.execute("UPDATE analyses SET revision = ? WHERE id = ?", (revision, analysis_id))
 
-        indexed = reindex_analysis(analysis_id)
+        indexed = _invoke_cancelable(
+            reindex_analysis,
+            analysis_id,
+            cancel_check=lambda: check_cancellation(job_id),
+        )
         if not indexed and processing_settings.get("enable_embeddings"):
             raise RuntimeError("Индексация анализа не выполнена: embedding-модель недоступна.")
+        mark_stage("indexing", "success" if indexed else "partial", "indexed" if indexed else "lexical_only")
+        structured_result["stage_results"] = stage_results
+        structured_json = json.dumps(structured_result, ensure_ascii=False)
         completion_timestamp = now()
         progress_json, finished_at = terminal_progress(
             job_id,
@@ -342,7 +643,14 @@ def process_asset(
             terminal_stage="completed",
         )
         with db() as connection:
-            connection.execute("UPDATE analyses SET status = 'completed', updated_at = ? WHERE id = ?", (completion_timestamp, analysis_id))
+            connection.execute(
+                "UPDATE analyses SET status = 'completed', structured_result = ?, updated_at = ? WHERE id = ?",
+                (structured_json, completion_timestamp, analysis_id),
+            )
+            connection.execute(
+                "UPDATE analysis_revisions SET structured_result = ? WHERE analysis_id = ? AND revision = (SELECT revision FROM analyses WHERE id = ?)",
+                (structured_json, analysis_id, analysis_id),
+            )
             connection.execute("UPDATE assets SET status = 'ready' WHERE id = ?", (asset_id,))
             connection.execute(
                 "UPDATE jobs SET status = 'completed', stage = 'completed', progress = ?, finished_at = ?, updated_at = ? WHERE id = ?",
@@ -350,9 +658,16 @@ def process_asset(
             )
     except JobCancelled:
         timestamp = now()
+        mark_stage(current_stage, "cancelled", "cancelled")
+        if structured_result.get("parse_status") != "invalid":
+            structured_result["parse_status"] = "partial"
+        structured_result["stage_results"] = stage_results
         progress_json, finished_at = terminal_progress(job_id, processed_units=0, total_units=0, terminal_stage="cancelled")
         with db() as connection:
-            connection.execute("UPDATE analyses SET status = 'cancelled', updated_at = ? WHERE id = ?", (timestamp, analysis_id))
+            connection.execute(
+                "UPDATE analyses SET status = 'cancelled', transcript = ?, summary = ?, structured_result = ?, audio_events = ?, warnings = ?, updated_at = ? WHERE id = ?",
+                (transcript, summary, json.dumps(structured_result, ensure_ascii=False), json.dumps(audio_events, ensure_ascii=False), json.dumps(warnings, ensure_ascii=False), timestamp, analysis_id),
+            )
             connection.execute("UPDATE assets SET status = 'ready' WHERE id = ?", (asset_id,))
             connection.execute(
                 "UPDATE jobs SET status = 'cancelled', stage = 'cancelled', progress = ?, finished_at = ?, updated_at = ? WHERE id = ?",
@@ -361,9 +676,17 @@ def process_asset(
     except Exception as exc:
         timestamp = now()
         error = str(exc)[:2000]
+        mark_stage(current_stage, "failed", "stage_failed", error)
+        if error not in warnings:
+            warnings.append(error)
+        structured_result["parse_status"] = "partial"
+        structured_result["stage_results"] = stage_results
         progress_json, finished_at = terminal_progress(job_id, processed_units=0, total_units=0, terminal_stage="failed")
         with db() as connection:
-            connection.execute("UPDATE analyses SET status = 'failed', warnings = ?, updated_at = ? WHERE id = ?", (json.dumps([error], ensure_ascii=False), timestamp, analysis_id))
+            connection.execute(
+                "UPDATE analyses SET status = 'failed', transcript = ?, summary = ?, structured_result = ?, audio_events = ?, warnings = ?, updated_at = ? WHERE id = ?",
+                (transcript, summary, json.dumps(structured_result, ensure_ascii=False), json.dumps(audio_events, ensure_ascii=False), json.dumps(warnings, ensure_ascii=False), timestamp, analysis_id),
+            )
             connection.execute("UPDATE assets SET status = 'ready' WHERE id = ?", (asset_id,))
             connection.execute(
                 "UPDATE jobs SET status = 'failed', stage = 'failed', progress = ?, error = ?, finished_at = ?, updated_at = ? WHERE id = ?",

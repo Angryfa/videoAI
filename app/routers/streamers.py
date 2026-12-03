@@ -35,10 +35,18 @@ def build_streamer_router(dependencies: StreamerRouterDependencies) -> APIRouter
         timestamp = now()
         with db() as connection:
             connection.execute(
-                "INSERT INTO streamers (id, display_name, aliases, channels, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO streamers (id, display_name, aliases, channels, description, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
                 (streamer_id, payload.display_name, json.dumps(payload.aliases, ensure_ascii=False), json.dumps(payload.channels, ensure_ascii=False), payload.description, timestamp, timestamp),
             )
-        return {"id": streamer_id, **payload.model_dump(), "created_at": timestamp, "updated_at": timestamp}
+            connection.execute(
+                """INSERT INTO streamer_revisions
+                   (id, streamer_id, revision, display_name, aliases, channels, description, created_at)
+                   VALUES (?, ?, 1, ?, ?, ?, ?, ?)""",
+                (str(uuid.uuid4()), streamer_id, payload.display_name,
+                 json.dumps(payload.aliases, ensure_ascii=False),
+                 json.dumps(payload.channels, ensure_ascii=False), payload.description, timestamp),
+            )
+        return {"id": streamer_id, **payload.model_dump(), "revision": 1, "created_at": timestamp, "updated_at": timestamp}
 
     @router.get("/api/v1/streamers", tags=["Стримеры"], summary="Получить список стримеров")
     def list_streamers(limit: int = 20, cursor: Optional[str] = None) -> dict[str, Any]:
@@ -73,29 +81,81 @@ def build_streamer_router(dependencies: StreamerRouterDependencies) -> APIRouter
         item["channels"] = json.loads(item["channels"] or "[]")
         return item
 
+    @router.get("/api/v1/streamers/{streamer_id}/revisions", tags=["Стримеры"], summary="Получить историю карточки стримера")
+    def list_streamer_revisions(streamer_id: str) -> list[dict[str, Any]]:
+        with db() as connection:
+            if not connection.execute("SELECT 1 FROM streamers WHERE id = ?", (streamer_id,)).fetchone():
+                raise HTTPException(404, "Стример не найден.")
+            rows = connection.execute(
+                "SELECT * FROM streamer_revisions WHERE streamer_id = ? ORDER BY revision DESC",
+                (streamer_id,),
+            ).fetchall()
+        result = []
+        for row in rows:
+            item = row_dict(row)
+            item["aliases"] = json.loads(item["aliases"] or "[]")
+            item["channels"] = json.loads(item["channels"] or "[]")
+            result.append(item)
+        return result
+
     @router.patch("/api/v1/streamers/{streamer_id}", tags=["Стримеры"], summary="Изменить карточку стримера")
     def update_streamer(streamer_id: str, payload: StreamerUpdate) -> dict[str, Any]:
-        changes = payload.model_dump(exclude_unset=True)
+        changes = payload.model_dump(exclude_unset=True, exclude={"expected_revision"})
         if not changes:
             return get_streamer(streamer_id)
         timestamp = now()
         with db() as connection:
-            if not connection.execute("SELECT 1 FROM streamers WHERE id = ?", (streamer_id,)).fetchone():
+            row = connection.execute("SELECT * FROM streamers WHERE id = ?", (streamer_id,)).fetchone()
+            if not row:
                 raise HTTPException(404, "Стример не найден.")
-            values = {"updated_at": timestamp}
-            if "display_name" in changes:
-                values["display_name"] = changes["display_name"]
-            if "aliases" in changes:
-                values["aliases"] = json.dumps(changes["aliases"], ensure_ascii=False)
-            if "channels" in changes:
-                values["channels"] = json.dumps(changes["channels"], ensure_ascii=False)
-            if "description" in changes:
-                values["description"] = changes["description"]
+            if payload.expected_revision is not None and payload.expected_revision != row["revision"]:
+                raise HTTPException(409, "REVISION_CONFLICT: стример уже изменился.")
+            display_name = changes.get("display_name", row["display_name"])
+            aliases = changes.get("aliases", json.loads(row["aliases"] or "[]"))
+            channels = changes.get("channels", json.loads(row["channels"] or "[]"))
+            description = changes.get("description", row["description"])
+            revision = int(row["revision"] or 1) + 1
+            aliases_json = json.dumps(aliases, ensure_ascii=False)
+            channels_json = json.dumps(channels, ensure_ascii=False)
             connection.execute(
-                "UPDATE streamers SET display_name = COALESCE(?, display_name), aliases = COALESCE(?, aliases), channels = COALESCE(?, channels), description = COALESCE(?, description), updated_at = ? WHERE id = ?",
-                (values.get("display_name"), values.get("aliases"), values.get("channels"), values.get("description"), timestamp, streamer_id),
+                """INSERT INTO streamer_revisions
+                   (id, streamer_id, revision, display_name, aliases, channels, description, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (str(uuid.uuid4()), streamer_id, revision, display_name, aliases_json, channels_json, description, timestamp),
+            )
+            connection.execute(
+                "UPDATE streamers SET display_name = ?, aliases = ?, channels = ?, description = ?, revision = ?, updated_at = ? WHERE id = ?",
+                (display_name, aliases_json, channels_json, description, revision, timestamp, streamer_id),
             )
         return get_streamer(streamer_id)
+
+    @router.post("/api/v1/streamers/{streamer_id}/revisions/{revision}/restore", tags=["Стримеры"], summary="Восстановить ревизию карточки стримера")
+    def restore_streamer_revision(streamer_id: str, revision: int) -> dict[str, Any]:
+        timestamp = now()
+        with db() as connection:
+            current = connection.execute("SELECT * FROM streamers WHERE id = ?", (streamer_id,)).fetchone()
+            if not current:
+                raise HTTPException(404, "Стример не найден.")
+            source = connection.execute(
+                "SELECT * FROM streamer_revisions WHERE streamer_id = ? AND revision = ?",
+                (streamer_id, revision),
+            ).fetchone()
+            if not source:
+                raise HTTPException(404, "Ревизия стримера не найдена.")
+            next_revision = int(current["revision"] or 1) + 1
+            connection.execute(
+                """INSERT INTO streamer_revisions
+                   (id, streamer_id, revision, display_name, aliases, channels, description, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (str(uuid.uuid4()), streamer_id, next_revision, source["display_name"], source["aliases"], source["channels"], source["description"], timestamp),
+            )
+            connection.execute(
+                """UPDATE streamers
+                   SET display_name = ?, aliases = ?, channels = ?, description = ?, revision = ?, updated_at = ?
+                   WHERE id = ?""",
+                (source["display_name"], source["aliases"], source["channels"], source["description"], next_revision, timestamp, streamer_id),
+            )
+        return {"status": "restored", "restored_from_revision": revision, "revision": next_revision, "streamer": get_streamer(streamer_id)}
 
     return router
 

@@ -8,12 +8,12 @@
   <link rel="stylesheet" href="/static/styles/default/layout.css?v=3">
   <link rel="stylesheet" href="/static/styles/default/forms.css?v=3">
   <link rel="stylesheet" href="/static/styles/default/buttons.css?v=3">
-  <link rel="stylesheet" href="/static/styles/default/components.css?v=16">
+  <link rel="stylesheet" href="/static/styles/default/components.css?v=27">
   <link rel="stylesheet" href="/static/styles/v1.0/typography.css?v=3">
-  <link rel="stylesheet" href="/static/styles/v1.0/layout.css?v=6">
+  <link rel="stylesheet" href="/static/styles/v1.0/layout.css?v=7">
   <link rel="stylesheet" href="/static/styles/v1.0/forms.css?v=10">
   <link rel="stylesheet" href="/static/styles/v1.0/buttons.css?v=10">
-  <link rel="stylesheet" href="/static/styles/v1.0/components.css?v=23">
+  <link rel="stylesheet" href="/static/styles/v1.0/components.css?v=34">
 </head>
 <body class="design-default">
   <button class="sidebar-toggle" onclick="toggleSidebar()" aria-label="Открыть меню">
@@ -28,6 +28,7 @@
       <a href="#overview" data-view-link="overview" onclick="showView('overview'); return false;">Главная</a>
       <a href="#jobsSection" data-view-link="jobs" onclick="showView('jobs'); return false;">Задания</a>
       <a href="#materialsSection" data-view-link="materials" onclick="showView('materials'); return false;">Материалы</a>
+      <a href="#knowledgeSection" data-view-link="knowledge" onclick="showView('knowledge'); return false;">Знания</a>
       <a href="#questionSection" data-view-link="chat" onclick="showView('chat'); return false;">Чат по знаниям</a>
       <a href="#profilesSection" data-view-link="profiles" data-admin-only hidden onclick="showView('profiles'); return false;">Профили анализа</a>
     </nav>
@@ -38,6 +39,7 @@
       <a href="#overview" onclick="showView('overview'); return false;">Рабочая область</a>
       <a href="#jobsSection" onclick="showView('jobs'); return false;">Задания</a>
       <a href="#materialsSection" onclick="showView('materials'); return false;">Материалы</a>
+      <a href="#knowledgeSection" onclick="showView('knowledge'); return false;">Знания</a>
       <a href="#profilesSection" data-admin-only hidden onclick="showView('profiles'); return false;">Профили анализа</a>
     </nav>
     <div class="header-actions"><button id="adminButton" class="admin-button" type="button" onclick="showView('admin')" aria-label="Администрирование" hidden><img src="/static/assets/gear-svgrepo-com.svg" alt="" aria-hidden="true"></button><button id="authButton" type="button" onclick="handleAuthButton()">Войти</button></div>
@@ -54,40 +56,31 @@
       <input id="loginUsername" placeholder="Имя пользователя" autocomplete="username">
       <input id="loginPassword" type="password" placeholder="Пароль" autocomplete="current-password">
       <button onclick="login()">Войти</button>
-      <div id="authStatus" class="muted"></div>
-    </section>
+      <div id="authStatus" class="muted" role="status" aria-live="polite"></div>
     </section>
   <section id="uploadSection" class="workspace-card upload-card view-section" data-view="overview">
     <h2>Загрузить материал</h2>
     <input id="file" type="file" accept="video/mp4,image/jpeg,image/png"><br>
     <input id="title" placeholder="Название материала"><br>
+    <input id="sourceUrl" type="url" placeholder="Ссылка на источник (необязательно)"><br>
+    <input id="recordedAt" type="datetime-local" aria-label="Дата и время записи (необязательно)"><br>
     <select id="streamerSelect"><option value="">Выберите стримера (обязательно для видео)</option></select>
     <select id="profileSelect"><option value="">Профиль по умолчанию</option></select><br>
     <button id="uploadButton" onclick="upload()">Загрузить и запустить</button>
-    <div id="status">Выберите файл для загрузки.</div>
-  </section>
+    <div id="status" role="status" aria-live="polite">Выберите файл для загрузки.</div>
   </section>
   <section id="profilesSection" class="workspace-card view-section" data-view="profiles">
     <h2>Управление анализом</h2>
     <div class="profiles-split">
       <section class="profiles-panel" aria-labelledby="streamersHeading">
-        <h3 id="streamersHeading">Стримеры</h3>
-        <input id="streamerName" placeholder="Имя стримера">
-        <input id="streamerAliases" placeholder="Псевдонимы через запятую">
-        <input id="streamerChannels" placeholder="Каналы/ссылки через запятую">
-        <input id="streamerDescription" placeholder="Описание">
-        <button onclick="createStreamer()">Добавить стримера</button>
+        <div class="profiles-panel-heading"><h3 id="streamersHeading">Стримеры</h3><button type="button" class="add-icon-button" onclick="openCreateModal('streamer')" aria-label="Добавить стримера">+</button></div>
         <div id="streamers" class="muted">Загрузка...</div>
       </section>
       <section class="profiles-panel" aria-labelledby="profilesHeading">
-        <h3 id="profilesHeading">Профили анализа</h3>
-        <input id="profileName" placeholder="Название профиля анализа">
-        <input id="profileInstructions" placeholder="Что искать в видео">
-        <button onclick="createProfile()">Добавить профиль</button>
+        <div class="profiles-panel-heading"><h3 id="profilesHeading">Профили анализа</h3><button type="button" class="add-icon-button" onclick="openCreateModal('profile')" aria-label="Добавить профиль анализа">+</button></div>
         <div id="profiles" class="muted">Загрузка...</div>
       </section>
     </div>
-  </section>
   </section>
   <div class="content-grid">
   <section id="jobsSection" class="workspace-card view-section" data-view="jobs">
@@ -113,23 +106,37 @@
       <button id="jobsNext" onclick="changeJobsPage(1)">Вперёд</button>
     </div>
   </section>
-  </section>
   <section id="materialsSection" class="workspace-card view-section" data-view="materials">
     <div class="materials-heading"><div><p class="eyebrow">БИБЛИОТЕКА</p><h1>Материалы</h1><p class="section-lead">Загруженные видео и исходные файлы для анализа.</p></div><button onclick="loadAssets()">Обновить</button></div>
     <div class="materials-toolbar"><label for="assetsPageSize">На странице</label><select id="assetsPageSize" onchange="assetsPageSize = Number(this.value); assetsPage = 1; loadAssets()"><option value="10">10</option><option value="20" selected>20</option><option value="50">50</option><option value="100">100</option></select></div>
     <div id="assets" class="materials-table-wrap">Загрузка...</div>
     <div class="jobs-pagination" aria-label="Пагинация материалов"><button id="assetsPrev" onclick="changeAssetsPage(-1)">Назад</button><span id="assetsPageLabel">Страница 1</span><button id="assetsNext" onclick="changeAssetsPage(1)">Вперёд</button></div>
   </section>
+  <section id="knowledgeSection" class="workspace-card view-section" data-view="knowledge">
+    <div class="materials-heading"><div><p class="eyebrow">БАЗА ЗНАНИЙ</p><h1>Знания</h1><p class="section-lead">Добавляйте проверенные факты и заметки, которые будут использоваться в чате.</p></div><button type="button" onclick="loadKnowledge()">Обновить</button></div>
+    <div class="knowledge-layout">
+      <section class="profiles-panel knowledge-create-panel" aria-labelledby="knowledgeCreateHeading">
+        <div class="profiles-panel-heading"><div><p class="eyebrow">НОВАЯ ЗАПИСЬ</p><h2 id="knowledgeCreateHeading">Добавить знание</h2></div><button type="button" class="add-icon-button" onclick="openKnowledgeModal()" aria-label="Добавить знание">+</button></div>
+        <p class="section-lead">Добавьте проверенный факт или заметку, чтобы использовать её при ответах в чате.</p>
+        <span class="knowledge-form-badge">Индексация после сохранения</span>
+        <div id="knowledgeStatus" class="knowledge-form-status muted" role="status" aria-live="polite"></div>
+      </section>
+      <section class="profiles-panel knowledge-results-panel" aria-labelledby="knowledgeItemsHeading"><div class="knowledge-list-heading"><div><p class="eyebrow">АКТИВНЫЕ ЗАПИСИ</p><h2 id="knowledgeItemsHeading">Сохранённые знания</h2></div><label class="knowledge-active-filter"><input id="knowledgeShowInactive" type="checkbox" onchange="resetKnowledgePagination(); loadKnowledge()"> Показывать исключённые</label></div><div id="knowledgeItems" class="knowledge-items">Загрузка...</div><div id="knowledgePagination" class="knowledge-pagination" hidden><button type="button" id="knowledgePrev" onclick="changeKnowledgePage(-1)">Назад</button><span id="knowledgePageLabel">Страница 1</span><button type="button" id="knowledgeNext" onclick="changeKnowledgePage(1)">Дальше</button></div></section>
+    </div>
   </section>
   </div>
   <section id="questionSection" class="workspace-card question-card view-section" data-view="chat">
     <h2>Вопрос по сохранённым материалам</h2>
-    <label class="question-mode-label" for="questionMode">Режим ответа</label>
-    <select id="questionMode" class="question-mode"><option value="knowledge" selected>По сохранённым материалам</option><option value="general">Общий ответ модели</option></select>
-    <label class="question-mode-label" for="questionStreamer">Область материалов</label>
-    <select id="questionStreamer" class="question-mode"><option value="">Все стримеры</option></select>
-    <label class="question-mode-label" for="questionImages">Изображения для вопроса (необязательно)</label>
-    <select id="questionImages" class="question-mode" multiple size="3"><option disabled>Загрузка изображений…</option></select>
+    <div class="question-settings" aria-label="Настройки ответа">
+      <label class="question-setting" for="questionMode"><span>Режим ответа</span><select id="questionMode"><option value="knowledge" selected>По сохранённым материалам</option><option value="general">Общий ответ модели</option></select></label>
+      <label class="question-setting" for="questionProfile"><span>Профиль анализа</span><select id="questionProfile"><option value="">Профиль по умолчанию</option></select></label>
+      <label class="question-setting" for="questionStreamer"><span>Область материалов</span><select id="questionStreamer"><option value="">Все стримеры</option></select></label>
+      <div class="question-setting question-images-setting">
+        <label for="questionImages"><span>Изображения для вопроса <small>(необязательно)</small></span></label>
+        <select id="questionImages" multiple size="3"><option disabled>Загрузка изображений…</option></select>
+        <small class="question-setting-help">Можно выбрать несколько изображений, удерживая ⌘ или Ctrl.</small>
+      </div>
+    </div>
     <div class="question-composer">
       <input id="question" placeholder="Что известно из загруженных материалов?">
       <button id="askButton" onclick="ask()" aria-label="Отправить вопрос"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 18V6M7 11l5-5 5 5" /></svg></button>
@@ -137,7 +144,7 @@
     <div class="question-actions">
       <span id="questionLoading" class="question-loading" hidden>Формируется ответ<span class="loading-dots" aria-hidden="true"></span></span>
     </div>
-    <div id="answer"></div>
+    <div id="answer" role="status" aria-live="polite"></div>
     <div class="conversation-history">
       <div class="conversation-history-heading"><h3>История диалогов</h3><button type="button" onclick="loadConversations()">Обновить</button></div>
       <div id="conversationHistory" class="muted">Загрузка истории…</div>
@@ -145,7 +152,7 @@
   </section>
   <section id="adminSection" class="workspace-card view-section" data-view="admin">
     <div class="materials-heading"><div><p class="eyebrow">УПРАВЛЕНИЕ</p><h1>Администрирование</h1><p class="section-lead">Пользователи, токены и доступ к анализу и чату.</p></div></div>
-    <section class="admin-backup-panel" aria-labelledby="backupHeading"><div><h2 id="backupHeading">Резервная копия</h2><p class="section-lead">Сохранить базу данных и загруженные материалы в проверенный архив.</p></div><button type="button" onclick="createBackup()">Создать резервную копию</button><div id="backupStatus" class="muted" role="status"></div></section>
+    <section class="admin-backup-panel" aria-labelledby="backupHeading"><div><h2 id="backupHeading">Резервная копия</h2><p class="section-lead">Сохранить базу данных и загруженные материалы в проверенный архив.</p></div><button type="button" onclick="createBackup()">Создать резервную копию</button><button type="button" onclick="downloadDataset()">Скачать проверенные примеры</button><div id="backupStatus" class="muted" role="status"></div></section>
     <h2>Созданные резервные копии</h2><div id="adminBackups" class="admin-backups">Загрузка...</div>
     <h2>Пользователи</h2><div id="adminUsers">Загрузка...</div>
     <h2>Токены</h2><div id="adminTokens">Загрузка...</div>
@@ -171,11 +178,113 @@
       </div>
     </div>
   </div>
+  <div id="editModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="editModalTitle" onclick="closeEditModalOnBackdrop(event)" hidden>
+    <div class="modal edit-modal">
+      <div class="modal-header">
+        <h2 id="editModalTitle">Изменить</h2>
+        <button type="button" class="modal-close" onclick="closeEditModal()" aria-label="Закрыть">×</button>
+      </div>
+      <form id="editForm" onsubmit="submitEdit(event)">
+        <input id="editEntityType" type="hidden">
+        <input id="editEntityId" type="hidden">
+        <input id="editExpectedRevision" type="hidden">
+        <div id="editStreamerFields" hidden>
+          <label for="editStreamerName">Имя стримера</label>
+          <input id="editStreamerName" maxlength="200">
+          <label for="editStreamerAliases">Псевдонимы через запятую</label>
+          <input id="editStreamerAliases">
+          <label for="editStreamerChannels">Каналы/ссылки через запятую</label>
+          <input id="editStreamerChannels">
+          <label for="editStreamerDescription">Описание</label>
+          <textarea id="editStreamerDescription" rows="3"></textarea>
+        </div>
+        <div id="editProfileFields" hidden>
+          <label for="editProfileName">Название профиля анализа</label>
+          <input id="editProfileName" maxlength="200">
+          <label for="editProfileInstructions">Инструкции для модели</label>
+          <textarea id="editProfileInstructions" rows="4"></textarea>
+          <label for="editProfileCategories">Категории через запятую</label>
+          <input id="editProfileCategories">
+          <label for="editProfileLanguage">Язык</label>
+          <input id="editProfileLanguage" maxlength="20">
+        </div>
+        <div class="edit-history-actions">
+          <button type="button" id="editHistoryButton" onclick="toggleEditRevisionHistory()">Показать историю ревизий</button>
+        </div>
+        <div id="editRevisionHistory" class="edit-revision-history" hidden></div>
+        <div id="editStatus" class="form-status" role="status" aria-live="polite"></div>
+        <div class="modal-actions">
+          <button type="button" onclick="closeEditModal()">Отмена</button>
+          <button type="submit" id="editSubmitButton">Сохранить</button>
+        </div>
+      </form>
+    </div>
+  </div>
+  <div id="createModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="createModalTitle" onclick="closeCreateModalOnBackdrop(event)" hidden>
+    <div class="modal edit-modal">
+      <div class="modal-header">
+        <h2 id="createModalTitle">Добавить</h2>
+        <button type="button" class="modal-close" onclick="closeCreateModal()" aria-label="Закрыть">×</button>
+      </div>
+      <form id="createForm" onsubmit="submitCreate(event)">
+        <input id="createEntityType" type="hidden">
+        <div id="createStreamerFields" hidden>
+          <label for="createStreamerName">Имя стримера</label>
+          <input id="createStreamerName" maxlength="200">
+          <label for="createStreamerAliases">Псевдонимы через запятую</label>
+          <input id="createStreamerAliases">
+          <label for="createStreamerChannels">Каналы/ссылки через запятую</label>
+          <input id="createStreamerChannels">
+          <label for="createStreamerDescription">Описание</label>
+          <textarea id="createStreamerDescription" rows="3"></textarea>
+        </div>
+        <div id="createProfileFields" hidden>
+          <label for="createProfileName">Название профиля анализа</label>
+          <input id="createProfileName" maxlength="200">
+          <label for="createProfileInstructions">Инструкции для модели</label>
+          <textarea id="createProfileInstructions" rows="4"></textarea>
+          <label for="createProfileCategories">Категории через запятую</label>
+          <input id="createProfileCategories">
+          <label for="createProfileLanguage">Язык</label>
+          <input id="createProfileLanguage" maxlength="20" value="ru">
+        </div>
+        <div id="createStatus" class="form-status" role="status" aria-live="polite"></div>
+        <div class="modal-actions">
+          <button type="button" onclick="closeCreateModal()">Отмена</button>
+          <button type="submit" id="createSubmitButton">Создать</button>
+        </div>
+      </form>
+    </div>
+  </div>
+  <div id="knowledgeModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="knowledgeModalTitle" onclick="closeKnowledgeModalOnBackdrop(event)" hidden>
+    <div class="modal edit-modal knowledge-modal">
+      <div class="modal-header">
+        <div><p class="eyebrow">НОВАЯ ЗАПИСЬ</p><h2 id="knowledgeModalTitle">Добавить знание</h2></div>
+        <button type="button" class="modal-close" onclick="closeKnowledgeModal()" aria-label="Закрыть">×</button>
+      </div>
+      <form class="knowledge-form" onsubmit="createKnowledge(event)">
+        <label class="knowledge-field" for="knowledgeText"><span>Текст знания</span><textarea id="knowledgeText" rows="6" maxlength="10000" required placeholder="Например: Видео 1 показывает последовательность жестов 1–2–3–4–5."></textarea></label>
+        <div class="knowledge-form-grid">
+          <label class="knowledge-field" for="knowledgeKind"><span>Тип записи</span><select id="knowledgeKind"><option value="user_note">Заметка</option><option value="user_fact">Факт</option></select></label>
+          <label class="knowledge-field" for="knowledgeStreamer"><span>Стример <small>(необязательно)</small></span><select id="knowledgeStreamer"><option value="">Все стримеры</option></select></label>
+        </div>
+        <label class="knowledge-field" for="knowledgeSource"><span>Источник <small>(необязательно)</small></span><input id="knowledgeSource" maxlength="500" placeholder="Название видео, ссылка или комментарий"></label>
+        <div class="knowledge-dates"><label class="knowledge-field" for="knowledgeValidFrom"><span>Действует с</span><input id="knowledgeValidFrom" type="datetime-local"></label><label class="knowledge-field" for="knowledgeValidTo"><span>Действует до</span><input id="knowledgeValidTo" type="datetime-local"></label></div>
+        <div class="knowledge-form-actions"><button type="submit" id="knowledgeSaveButton">Добавить и проиндексировать</button><div id="knowledgeModalStatus" class="knowledge-form-status muted" role="status" aria-live="polite"></div></div>
+      </form>
+    </div>
+  </div>
   <script>
     const status = document.getElementById('status');
     let currentAnalysisId = null;
     let currentAssetId = null;
     let currentAnalysisRevision = 1;
+    const currentEvidenceItems = {segments: {}, events: {}, frames: {}};
+    const evidencePaging = {
+      segments: {cursor: null, next: null, stack: [], page: 1},
+      events: {cursor: null, next: null, stack: [], page: 1},
+      frames: {cursor: null, next: null, stack: [], page: 1}
+    };
     let jobsPage = 1;
     let jobsPageSize = 20;
     let jobsCursor = null;
@@ -194,14 +303,18 @@
       }
     }
     function showView(view, options = {}) {
-      const hashes = {overview: '#overview', auth: '#authSection', profiles: '#profilesSection', jobs: '#jobsSection', materials: '#materialsSection', chat: '#questionSection', admin: '#adminSection'};
-      const titles = {overview: 'Главная', auth: 'Авторизация', profiles: 'Профили анализа', jobs: 'Задания', materials: 'Материалы', chat: 'Чат по знаниям', admin: 'Администрирование'};
-      const protectedViews = new Set(['overview', 'profiles', 'jobs', 'materials', 'chat', 'admin']);
+      const hashes = {overview: '#overview', auth: '#authSection', profiles: '#profilesSection', jobs: '#jobsSection', materials: '#materialsSection', knowledge: '#knowledgeSection', chat: '#questionSection', admin: '#adminSection'};
+      const titles = {overview: 'Главная', auth: 'Авторизация', profiles: 'Профили анализа', jobs: 'Задания', materials: 'Материалы', knowledge: 'Знания', chat: 'Чат по знаниям', admin: 'Администрирование'};
+      const protectedViews = new Set(['overview', 'profiles', 'jobs', 'materials', 'knowledge', 'chat', 'admin']);
       if (protectedViews.has(view) && !localStorage.getItem('api_token')) {
         if (view !== 'auth') showView('auth', {fromHistory: true});
         return;
       }
       if (view === 'profiles' && localStorage.getItem('api_role') !== 'admin') {
+        showView('overview', {fromHistory: true});
+        return;
+      }
+      if (view === 'admin' && localStorage.getItem('api_role') !== 'admin') {
         showView('overview', {fromHistory: true});
         return;
       }
@@ -220,17 +333,31 @@
       }
       if (window.matchMedia('(max-width: 700px)').matches) toggleSidebar(false);
       if (view === 'admin') loadAdmin();
+      if (view === 'knowledge') loadKnowledge();
       window.scrollTo({top: 0, behavior: 'smooth'});
     }
-    const viewByHash = {'#authSection': 'auth', '#profilesSection': 'profiles', '#jobsSection': 'jobs', '#materialsSection': 'materials', '#questionSection': 'chat', '#adminSection': 'admin', '#overview': 'overview'};
+    const viewByHash = {'#authSection': 'auth', '#profilesSection': 'profiles', '#jobsSection': 'jobs', '#materialsSection': 'materials', '#knowledgeSection': 'knowledge', '#questionSection': 'chat', '#adminSection': 'admin', '#overview': 'overview'};
     const initialView = viewByHash[window.location.hash] || 'overview';
     showView(initialView, {fromHistory: true});
     window.addEventListener('popstate', () => showView(viewByHash[window.location.hash] || 'overview', {fromHistory: true}));
+    function hasApiToken() {
+      return Boolean(localStorage.getItem('api_token'));
+    }
+    function isPublicApiRequest(url) {
+      const path = String(url).split('?', 1)[0];
+      return path === '/api/v1/config/ui' || path === '/api/v1/health' || path.startsWith('/api/v1/auth/');
+    }
     async function apiFetch(url, options = {}) {
       const token = localStorage.getItem('api_token');
+      if (!token && !isPublicApiRequest(url)) {
+        return new Response(JSON.stringify({detail: 'Требуется авторизация.'}), {
+          status: 401,
+          headers: {'Content-Type': 'application/json'}
+        });
+      }
       const headers = new Headers(options.headers || {});
       if (token) headers.set('Authorization', 'Bearer ' + token);
-      const response = await fetch(url, {...options, headers});
+      const response = await fetch(url, {...options, headers, credentials: 'include'});
       if (response.status === 401 && !String(url).startsWith('/api/v1/auth/')) {
         localStorage.removeItem('api_token');
         localStorage.removeItem('api_role');
@@ -284,6 +411,12 @@
     }
     ['loginUsername', 'loginPassword'].forEach(id => {
       document.getElementById(id).addEventListener('input', () => setAuthFieldState(false));
+      document.getElementById(id).addEventListener('keydown', event => {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          login();
+        }
+      });
     });
     async function login() {
       const username = document.getElementById('loginUsername').value.trim();
@@ -293,7 +426,7 @@
         document.getElementById('authStatus').textContent = 'Введите имя пользователя и пароль.';
         return;
       }
-      const response = await fetch('/api/v1/auth/token', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({
+      const response = await fetch('/api/v1/auth/token', {method: 'POST', credentials: 'include', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({
         username,
         password
       })});
@@ -308,11 +441,12 @@
       localStorage.setItem('api_access_enabled', String(body.access_enabled !== false));
       document.getElementById('authStatus').textContent = 'Выполнен вход: ' + body.username + ' (' + body.role + ')';
       updateAuthButton();
+      refreshAuthenticatedData();
       setTimeout(() => showView('overview'), 500);
     }
     async function logout() {
       if (localStorage.getItem('api_token')) {
-        await fetch('/api/v1/auth/revoke', {method: 'POST', headers: {'Authorization': 'Bearer ' + localStorage.getItem('api_token')}}).catch(() => {});
+        await fetch('/api/v1/auth/revoke', {method: 'POST', credentials: 'include', headers: {'Authorization': 'Bearer ' + localStorage.getItem('api_token')}}).catch(() => {});
       }
       localStorage.removeItem('api_token');
       localStorage.removeItem('api_role');
@@ -333,7 +467,7 @@
       const tokens = tokenPayload.items || [];
       const backups = (await backupsResponse.json()).items || [];
       document.getElementById('adminBackups').innerHTML = backups.length
-        ? backups.map(item => `<div class="admin-row"><strong>${escapeHtml(item.filename)}</strong><span>${escapeHtml(formatDateTime(item.created_at))}</span><span>${escapeHtml(formatBytes(item.size_bytes))}</span><button type="button" onclick="verifyBackup('${escapeHtml(item.filename)}', this)">Проверить</button></div>`).join('')
+        ? backups.map(item => `<div class="admin-row"><strong>${escapeHtml(item.filename)}</strong><span>${escapeHtml(formatDateTime(item.created_at))}</span><span>${escapeHtml(formatBytes(item.size_bytes))}</span><button type="button" onclick="downloadBackup('${escapeHtml(item.filename)}')">Скачать</button><button type="button" onclick="verifyBackup('${escapeHtml(item.filename)}', this)">Проверить</button></div>`).join('')
         : '<span class="muted">Резервных копий пока нет.</span>';
       const activeAdminCount = users.filter(user => user.role === 'admin' && user.access_enabled).length;
       document.getElementById('adminUsers').innerHTML = users.map(user => { const soleAdmin = user.role === 'admin' && user.access_enabled && activeAdminCount <= 1; return `<div class="admin-row"><strong>${escapeHtml(user.username)}</strong><span>${escapeHtml(user.role)}</span><span class="admin-access-status ${user.access_enabled ? 'is-enabled' : 'is-disabled'}">${user.access_enabled ? 'Доступ разрешён' : 'Доступ отключён'}</span><button class="admin-access-action ${user.access_enabled ? 'is-danger' : 'is-success'}" ${soleAdmin ? 'disabled title="Единственного администратора отключить нельзя"' : ''} onclick="toggleUserAccess('${user.id}', ${user.access_enabled ? 'false' : 'true'})">${user.access_enabled ? 'Запретить' : 'Разрешить'}</button><button class="admin-issue-token" onclick="issueAdminToken('${user.id}')">Выдать токен</button></div>`; }).join('') || 'Пользователей нет.';
@@ -379,6 +513,52 @@
         status.textContent = 'Проверка резервной копии не выполнена.';
       } finally {
         button.disabled = false;
+      }
+    }
+    async function downloadBackup(filename) {
+      const status = document.getElementById('backupStatus');
+      status.textContent = 'Готовим архив к скачиванию…';
+      try {
+        const response = await apiFetch('/api/v1/admin/backups/' + encodeURIComponent(filename) + '/download');
+        if (!response.ok) {
+          const body = await response.json().catch(() => ({}));
+          status.textContent = body.detail || 'Не удалось скачать резервную копию.';
+          return;
+        }
+        const blob = await response.blob();
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(blob);
+        link.download = filename;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+        status.textContent = 'Архив скачан: ' + filename;
+      } catch (error) {
+        status.textContent = 'Не удалось связаться с сервером.';
+      }
+    }
+    async function downloadDataset() {
+      const status = document.getElementById('backupStatus');
+      status.textContent = 'Готовим выгрузку JSONL…';
+      try {
+        const response = await apiFetch('/api/v1/datasets/export');
+        if (!response.ok) {
+          const body = await response.json().catch(() => ({}));
+          status.textContent = body.detail || 'Не удалось скачать проверенные примеры.';
+          return;
+        }
+        const blob = await response.blob();
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(blob);
+        link.download = 'verified-examples.jsonl';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+        status.textContent = 'Выгрузка JSONL скачана.';
+      } catch (error) {
+        status.textContent = 'Не удалось связаться с сервером.';
       }
     }
     async function toggleUserAccess(userId, enabled) {
@@ -477,40 +657,48 @@
       const uploadButton = document.getElementById('uploadButton');
       uploadButton.disabled = true;
       status.textContent = 'Загрузка файла…';
-      const data = new FormData();
-      data.append('file', file);
-      data.append('title', document.getElementById('title').value || file.name);
-      const profileId = document.getElementById('profileSelect').value;
-      if (streamerId) data.append('streamer_id', streamerId);
-      if (profileId) data.append('profile_id', profileId);
-      const response = await apiFetch('/api/v1/assets', {
-        method: 'POST',
-        headers: {'Idempotency-Key': crypto.randomUUID()},
-        body: data
-      });
-      const body = await response.json();
-      if (!response.ok) {
-        status.textContent = JSON.stringify(body, null, 2);
+      try {
+        const data = new FormData();
+        data.append('file', file);
+        data.append('title', document.getElementById('title').value || file.name);
+        const sourceUrl = document.getElementById('sourceUrl').value.trim();
+        const recordedAt = document.getElementById('recordedAt').value;
+        const profileId = document.getElementById('profileSelect').value;
+        if (streamerId) data.append('streamer_id', streamerId);
+        if (profileId) data.append('profile_id', profileId);
+        if (sourceUrl) data.append('source_url', sourceUrl);
+        if (recordedAt) data.append('recorded_at', new Date(recordedAt).toISOString());
+        const response = await apiFetch('/api/v1/assets', {
+          method: 'POST',
+          headers: {'Idempotency-Key': crypto.randomUUID()},
+          body: data
+        });
+        const body = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          status.textContent = body.detail || 'Не удалось загрузить файл.';
+          return;
+        }
+        status.textContent = 'Файл загружен. Запускаем обработку…';
+        const analysisResponse = await apiFetch('/api/v1/analyses', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID()},
+          body: JSON.stringify({asset_id: body.asset_id, profile_id: profileId || null})
+        });
+        const analysisBody = await analysisResponse.json().catch(() => ({}));
+        if (!analysisResponse.ok) {
+          status.textContent = analysisBody.detail || 'Не удалось запустить анализ.';
+          return;
+        }
+        localStorage.setItem('last_analysis_id', analysisBody.analysis_id);
+        await watchAnalysis(analysisBody.analysis_id);
+      } catch (error) {
+        status.textContent = 'Не удалось связаться с сервером. Проверьте подключение и повторите попытку.';
+      } finally {
         uploadButton.disabled = false;
-        return;
       }
-      status.textContent = 'Файл загружен. Запускаем обработку…';
-      const analysisResponse = await apiFetch('/api/v1/analyses', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID()},
-        body: JSON.stringify({asset_id: body.asset_id, profile_id: profileId || null})
-      });
-      const analysisBody = await analysisResponse.json();
-      if (!analysisResponse.ok) {
-        status.textContent = JSON.stringify(analysisBody, null, 2);
-        uploadButton.disabled = false;
-        return;
-      }
-      localStorage.setItem('last_analysis_id', analysisBody.analysis_id);
-      await watchAnalysis(analysisBody.analysis_id);
-      uploadButton.disabled = false;
     }
     let questionPending = false;
+    let activeConversationId = null;
     function escapeHtml(value) {
       return String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
     }
@@ -589,10 +777,11 @@
         const response = await apiFetch('/api/v1/questions', {
           method: 'POST',
           headers: {'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID()},
-          body: JSON.stringify({question, mode: document.getElementById('questionMode').value, streamer_ids: streamerId ? [streamerId] : [], image_asset_ids})
+          body: JSON.stringify({question, mode: document.getElementById('questionMode').value, conversation_id: activeConversationId, profile_id: document.getElementById('questionProfile').value || null, streamer_ids: streamerId ? [streamerId] : [], image_asset_ids})
         });
         const body = await response.json();
         if (response.ok) {
+          if (body.conversation_id) activeConversationId = body.conversation_id;
           if (body.question_id && body.status !== 'completed') await watchQuestion(body.question_id);
           else renderQuestionAnswer(body);
         }
@@ -625,29 +814,90 @@
       }
     });
     async function createStreamer() {
-      const response = await apiFetch('/api/v1/streamers', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({
-        display_name: document.getElementById('streamerName').value,
-        aliases: document.getElementById('streamerAliases').value.split(',').map(value => value.trim()).filter(Boolean),
-        channels: document.getElementById('streamerChannels').value.split(',').map(value => value.trim()).filter(Boolean),
-        description: document.getElementById('streamerDescription').value
-      })});
-      if (!response.ok) return alert('Не удалось создать стримера.');
-      document.getElementById('streamerName').value = '';
-      await loadStreamers();
+      openCreateModal('streamer');
     }
     async function createProfile() {
-      const response = await apiFetch('/api/v1/profiles', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({
-        name: document.getElementById('profileName').value,
-        instructions: document.getElementById('profileInstructions').value,
-        categories: [], language: 'ru'
-      })});
-      if (!response.ok) return alert('Не удалось создать профиль.');
-      document.getElementById('profileName').value = '';
-      await loadProfiles();
+      openCreateModal('profile');
+    }
+    function csvValues(value) {
+      return String(value || '').split(',').map(item => item.trim()).filter(Boolean);
+    }
+    function openCreateModal(type) {
+      const modal = document.getElementById('createModal');
+      const isStreamer = type === 'streamer';
+      document.getElementById('createForm').reset();
+      document.getElementById('createEntityType').value = isStreamer ? 'streamer' : 'profile';
+      document.getElementById('createModalTitle').textContent = isStreamer ? 'Добавить стримера' : 'Добавить профиль анализа';
+      document.getElementById('createStreamerFields').hidden = !isStreamer;
+      document.getElementById('createProfileFields').hidden = isStreamer;
+      document.getElementById('createStreamerName').required = isStreamer;
+      document.getElementById('createProfileName').required = !isStreamer;
+      document.getElementById('createStatus').textContent = '';
+      modal.hidden = false;
+      modal.classList.add('open');
+      document.getElementById(isStreamer ? 'createStreamerName' : 'createProfileName').focus();
+    }
+    function closeCreateModal() {
+      const modal = document.getElementById('createModal');
+      modal.classList.remove('open');
+      modal.hidden = true;
+      document.getElementById('createStatus').textContent = '';
+    }
+    function closeCreateModalOnBackdrop(event) {
+      if (event.target === event.currentTarget) closeCreateModal();
+    }
+    async function submitCreate(event) {
+      event.preventDefault();
+      const type = document.getElementById('createEntityType').value;
+      const isStreamer = type === 'streamer';
+      const statusBox = document.getElementById('createStatus');
+      const submitButton = document.getElementById('createSubmitButton');
+      const body = isStreamer ? {
+        display_name: document.getElementById('createStreamerName').value.trim(),
+        aliases: csvValues(document.getElementById('createStreamerAliases').value),
+        channels: csvValues(document.getElementById('createStreamerChannels').value),
+        description: document.getElementById('createStreamerDescription').value.trim()
+      } : {
+        name: document.getElementById('createProfileName').value.trim(),
+        instructions: document.getElementById('createProfileInstructions').value.trim(),
+        categories: csvValues(document.getElementById('createProfileCategories').value),
+        language: document.getElementById('createProfileLanguage').value.trim() || 'ru'
+      };
+      if ((isStreamer && !body.display_name) || (!isStreamer && !body.name)) {
+        statusBox.textContent = isStreamer ? 'Укажите имя стримера.' : 'Укажите название профиля.';
+        return;
+      }
+      submitButton.disabled = true;
+      statusBox.textContent = 'Создание…';
+      try {
+        const response = await apiFetch(isStreamer ? '/api/v1/streamers' : '/api/v1/profiles', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(body)
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          statusBox.textContent = payload.detail || 'Не удалось создать запись.';
+          return;
+        }
+        closeCreateModal();
+        if (isStreamer) await loadStreamers();
+        else await loadProfiles();
+      } catch (error) {
+        statusBox.textContent = 'Не удалось связаться с сервером.';
+      } finally {
+        submitButton.disabled = false;
+      }
     }
     async function loadStreamers() {
       const response = await apiFetch('/api/v1/streamers');
-      const payload = await response.json();
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const message = payload.detail || 'Не удалось загрузить список стримеров.';
+        const list = document.getElementById('streamers');
+        if (list) list.innerHTML = '<span class="error">' + escapeHtml(message) + '</span>';
+        return;
+      }
       const items = Array.isArray(payload) ? payload : (payload.items || []);
       document.getElementById('streamerSelect').innerHTML = '<option value="">Выберите стримера (обязательно для видео)</option>' +
         items.map(item => '<option value="' + escapeHtml(item.id) + '">' + escapeHtml(item.display_name) + '</option>').join('');
@@ -656,20 +906,371 @@
         questionStreamer.innerHTML = '<option value="">Все стримеры</option>' +
           items.map(item => '<option value="' + escapeHtml(item.id) + '">' + escapeHtml(item.display_name) + '</option>').join('');
       }
+      const knowledgeStreamer = document.getElementById('knowledgeStreamer');
+      if (knowledgeStreamer) {
+        knowledgeStreamer.innerHTML = '<option value="">Все стримеры</option>' +
+          items.map(item => '<option value="' + escapeHtml(item.id) + '">' + escapeHtml(item.display_name) + '</option>').join('');
+      }
       const list = document.getElementById('streamers');
       if (list) list.innerHTML = items.length
-        ? items.map(item => '<div class="profile-item"><strong>' + escapeHtml(item.display_name) + '</strong><small>' + escapeHtml((item.aliases || []).join(', ') || 'Псевдонимы не указаны') + '</small></div>').join('')
+        ? items.map(item => '<div class="profile-item"><div class="profile-item-heading"><strong>' + escapeHtml(item.display_name) + '</strong><span class="muted">версия ' + escapeHtml(item.revision || 1) + '</span><button type="button" onclick="editStreamer(\'' + escapeHtml(item.id) + '\')">Изменить</button></div><small>' + escapeHtml((item.aliases || []).join(', ') || 'Псевдонимы не указаны') + '</small></div>').join('')
         : 'Стримеров пока нет.';
     }
     async function loadProfiles() {
       const response = await apiFetch('/api/v1/profiles');
-      const payload = await response.json();
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const message = payload.detail || 'Не удалось загрузить список профилей.';
+        const list = document.getElementById('profiles');
+        if (list) list.innerHTML = '<span class="error">' + escapeHtml(message) + '</span>';
+        return;
+      }
       const items = Array.isArray(payload) ? payload : (payload.items || []);
       document.getElementById('profileSelect').innerHTML = '<option value="">Профиль по умолчанию</option>' +
         items.map(item => '<option value="' + escapeHtml(item.id) + '">' + escapeHtml(item.name) + ' (v' + item.revision + ')</option>').join('');
+      const questionProfile = document.getElementById('questionProfile');
+      if (questionProfile) questionProfile.innerHTML = '<option value="">Профиль по умолчанию</option>' +
+        items.map(item => '<option value="' + escapeHtml(item.id) + '">' + escapeHtml(item.name) + ' (v' + item.revision + ')</option>').join('');
       document.getElementById('profiles').innerHTML = items.length
-        ? items.map(item => '<div class="job"><strong>' + escapeHtml(item.name) + '</strong> · версия ' + item.revision + '<br><small>' + escapeHtml(item.instructions || 'Без дополнительных инструкций') + '</small></div>').join('')
+        ? items.map(item => '<div class="profile-item"><div class="profile-item-heading"><strong>' + escapeHtml(item.name) + '</strong><span class="muted">версия ' + escapeHtml(item.revision) + '</span><button type="button" onclick="editProfile(\'' + escapeHtml(item.id) + '\')">Изменить</button></div><small>' + escapeHtml(item.instructions || 'Без дополнительных инструкций') + '</small></div>').join('')
         : 'Профилей пока нет.';
+    }
+    function closeEditModal() {
+      const modal = document.getElementById('editModal');
+      if (!modal) return;
+      modal.hidden = true;
+      modal.classList.remove('open');
+      document.getElementById('editStatus').textContent = '';
+    }
+    function closeEditModalOnBackdrop(event) {
+      if (event.target === event.currentTarget) closeEditModal();
+    }
+    function csvValues(value) {
+      return String(value || '').split(',').map(item => item.trim()).filter(Boolean);
+    }
+    async function openEditModal(type, id) {
+      const endpoint = type === 'streamer' ? '/api/v1/streamers/' : '/api/v1/profiles/';
+      const response = await apiFetch(endpoint + encodeURIComponent(id));
+      const current = await response.json().catch(() => ({}));
+      if (!response.ok) return alert(current.detail || 'Не удалось загрузить данные для редактирования.');
+      document.getElementById('editEntityType').value = type;
+      document.getElementById('editEntityId').value = id;
+      document.getElementById('editExpectedRevision').value = current.revision || '';
+      document.getElementById('editStreamerFields').hidden = type !== 'streamer';
+      document.getElementById('editProfileFields').hidden = type !== 'profile';
+      document.getElementById('editRevisionHistory').hidden = true;
+      document.getElementById('editRevisionHistory').innerHTML = '';
+      document.getElementById('editHistoryButton').textContent = 'Показать историю ревизий';
+      document.getElementById('editStreamerName').required = type === 'streamer';
+      document.getElementById('editProfileName').required = type === 'profile';
+      document.getElementById('editModalTitle').textContent = type === 'streamer' ? 'Изменить стримера' : 'Изменить профиль анализа';
+      if (type === 'streamer') {
+        document.getElementById('editStreamerName').value = current.display_name || '';
+        document.getElementById('editStreamerAliases').value = (current.aliases || []).join(', ');
+        document.getElementById('editStreamerChannels').value = (current.channels || []).join(', ');
+        document.getElementById('editStreamerDescription').value = current.description || '';
+      } else {
+        document.getElementById('editProfileName').value = current.name || '';
+        document.getElementById('editProfileInstructions').value = current.instructions || '';
+        document.getElementById('editProfileCategories').value = (current.categories || []).join(', ');
+        document.getElementById('editProfileLanguage').value = current.language || 'ru';
+      }
+      const modal = document.getElementById('editModal');
+      modal.hidden = false;
+      modal.classList.add('open');
+      const firstField = type === 'streamer' ? 'editStreamerName' : 'editProfileName';
+      document.getElementById(firstField).focus();
+    }
+    function editStreamer(streamerId) { return openEditModal('streamer', streamerId); }
+    function editProfile(profileId) { return openEditModal('profile', profileId); }
+    async function toggleEditRevisionHistory() {
+      const panel = document.getElementById('editRevisionHistory');
+      const button = document.getElementById('editHistoryButton');
+      if (!panel || !button) return;
+      if (!panel.hidden) {
+        panel.hidden = true;
+        button.textContent = 'Показать историю ревизий';
+        return;
+      }
+      const type = document.getElementById('editEntityType').value;
+      const id = document.getElementById('editEntityId').value;
+      const endpoint = type === 'streamer' ? '/api/v1/streamers/' : '/api/v1/profiles/';
+      panel.hidden = false;
+      button.textContent = 'Скрыть историю ревизий';
+      panel.innerHTML = '<div class="muted">Загрузка истории…</div>';
+      const response = await apiFetch(endpoint + encodeURIComponent(id) + '/revisions');
+      const payload = await response.json().catch(() => []);
+      if (!response.ok) {
+        panel.innerHTML = '<span class="error">' + escapeHtml(payload.detail || 'Не удалось загрузить историю.') + '</span>';
+        return;
+      }
+      const revisions = Array.isArray(payload) ? payload : (payload.items || []);
+      const currentRevision = Number(document.getElementById('editExpectedRevision').value || 1);
+      panel.innerHTML = revisions.length
+        ? '<h3>История ревизий</h3>' + revisions.map(item => {
+          const current = Number(item.revision) === currentRevision;
+          const value = type === 'streamer'
+            ? '<strong>' + escapeHtml(item.display_name || '') + '</strong><span>' + escapeHtml((item.aliases || []).join(', ') || 'Псевдонимы не указаны') + '</span>'
+            : '<strong>' + escapeHtml(item.name || '') + '</strong><span>' + escapeHtml(item.instructions || 'Без дополнительных инструкций') + '</span>';
+          return '<div class="edit-revision-item"><div class="edit-revision-heading"><strong>Ревизия ' + escapeHtml(item.revision) + '</strong><span>' + escapeHtml(formatDateTime(item.created_at)) + '</span></div><div class="edit-revision-value">' + value + '</div>' + (current ? '<span class="muted">Текущая</span>' : '<button type="button" onclick="restoreEditRevision(' + Number(item.revision) + ')">Восстановить</button>') + '</div>';
+        }).join('')
+        : '<span class="muted">История пока пуста.</span>';
+    }
+    async function restoreEditRevision(revision) {
+      const type = document.getElementById('editEntityType').value;
+      const id = document.getElementById('editEntityId').value;
+      if (!id || !window.confirm('Восстановить ревизию ' + revision + '? Будет создана новая текущая ревизия.')) return;
+      const endpoint = type === 'streamer' ? '/api/v1/streamers/' : '/api/v1/profiles/';
+      const response = await apiFetch(endpoint + encodeURIComponent(id) + '/revisions/' + revision + '/restore', {method: 'POST'});
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        document.getElementById('editStatus').textContent = body.detail || 'Не удалось восстановить ревизию.';
+        return;
+      }
+      closeEditModal();
+      await (type === 'streamer' ? loadStreamers() : loadProfiles());
+    }
+    async function submitEdit(event) {
+      event.preventDefault();
+      const type = document.getElementById('editEntityType').value;
+      const id = document.getElementById('editEntityId').value;
+      const statusBox = document.getElementById('editStatus');
+      const submitButton = document.getElementById('editSubmitButton');
+      const endpoint = type === 'streamer' ? '/api/v1/streamers/' : '/api/v1/profiles/';
+      const body = type === 'streamer'
+        ? {display_name: document.getElementById('editStreamerName').value.trim(), aliases: csvValues(document.getElementById('editStreamerAliases').value), channels: csvValues(document.getElementById('editStreamerChannels').value), description: document.getElementById('editStreamerDescription').value, expected_revision: Number(document.getElementById('editExpectedRevision').value) || undefined}
+        : {name: document.getElementById('editProfileName').value.trim(), instructions: document.getElementById('editProfileInstructions').value, categories: csvValues(document.getElementById('editProfileCategories').value), language: document.getElementById('editProfileLanguage').value.trim() || 'ru', expected_revision: Number(document.getElementById('editExpectedRevision').value) || undefined};
+      if ((type === 'streamer' && !body.display_name) || (type === 'profile' && !body.name)) {
+        statusBox.textContent = 'Заполните обязательное название.';
+        return;
+      }
+      submitButton.disabled = true;
+      statusBox.textContent = 'Сохранение…';
+      try {
+        const response = await apiFetch(endpoint + encodeURIComponent(id), {method: 'PATCH', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+        const responseBody = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          statusBox.textContent = responseBody.detail || responseBody.error?.message || 'Не удалось сохранить изменения.';
+          return;
+        }
+        closeEditModal();
+        await (type === 'streamer' ? loadStreamers() : loadProfiles());
+      } catch (error) {
+        statusBox.textContent = 'Не удалось сохранить изменения. Проверьте соединение.';
+      } finally {
+        submitButton.disabled = false;
+      }
+    }
+    async function watchKnowledgeJob(jobId) {
+      const statusBox = document.getElementById('knowledgeModalStatus') || document.getElementById('knowledgeStatus');
+      if (!jobId) return;
+      for (let attempt = 0; attempt < 300; attempt += 1) {
+        const response = await apiFetch('/api/v1/jobs/' + encodeURIComponent(jobId));
+        const body = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          statusBox.textContent = body.detail || 'Индексация поставлена в очередь.';
+          return;
+        }
+        if (body.status === 'completed') {
+          statusBox.textContent = 'Готово: знание проиндексировано и доступно в чате.';
+          await loadKnowledge();
+          return;
+        }
+        if (body.status === 'failed' || body.status === 'cancelled') {
+          statusBox.textContent = (body.status === 'failed' ? 'Индексация завершилась с ошибкой: ' : 'Индексация отменена: ') + (body.error || 'без подробностей');
+          await loadKnowledge();
+          return;
+        }
+        statusBox.textContent = body.stage === 'indexing' ? 'Индексируем знание…' : 'Знание поставлено в очередь…';
+        await new Promise(resolve => setTimeout(resolve, 800));
+      }
+      statusBox.textContent = 'Индексация всё ещё выполняется. Обновите список позже.';
+    }
+    function openKnowledgeModal() {
+      const modal = document.getElementById('knowledgeModal');
+      const form = modal?.querySelector('form');
+      if (!modal) return;
+      form?.reset();
+      const statusBox = document.getElementById('knowledgeModalStatus');
+      if (statusBox) statusBox.textContent = '';
+      modal.hidden = false;
+      modal.classList.add('open');
+      document.getElementById('knowledgeText')?.focus();
+    }
+    function closeKnowledgeModal() {
+      const modal = document.getElementById('knowledgeModal');
+      if (!modal) return;
+      modal.classList.remove('open');
+      modal.hidden = true;
+    }
+    function closeKnowledgeModalOnBackdrop(event) {
+      if (event.target === event.currentTarget) closeKnowledgeModal();
+    }
+    function knowledgePayloadFromForm() {
+      const valueOrNull = id => {
+        const value = document.getElementById(id).value.trim();
+        return value || null;
+      };
+      return {
+        text: document.getElementById('knowledgeText').value.trim(),
+        kind: document.getElementById('knowledgeKind').value,
+        source: document.getElementById('knowledgeSource').value.trim(),
+        streamer_id: valueOrNull('knowledgeStreamer'),
+        valid_from: valueOrNull('knowledgeValidFrom'),
+        valid_to: valueOrNull('knowledgeValidTo')
+      };
+    }
+    async function createKnowledge(event) {
+      if (event) event.preventDefault();
+      const statusBox = document.getElementById('knowledgeModalStatus');
+      const button = document.getElementById('knowledgeSaveButton');
+      const payload = knowledgePayloadFromForm();
+      if (!payload.text) { statusBox.textContent = 'Введите текст знания.'; return; }
+      button.disabled = true;
+      statusBox.textContent = 'Сохраняем знание…';
+      try {
+        const response = await apiFetch('/api/v1/knowledge', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
+        const body = await response.json().catch(() => ({}));
+        if (!response.ok) { statusBox.textContent = body.detail || 'Не удалось сохранить знание.'; return; }
+        document.getElementById('knowledgeText').value = '';
+        document.getElementById('knowledgeSource').value = '';
+        document.getElementById('knowledgeValidFrom').value = '';
+        document.getElementById('knowledgeValidTo').value = '';
+        statusBox.textContent = 'Знание сохранено. Запускаем индексацию…';
+        await loadKnowledge();
+        await watchKnowledgeJob(body.job_id);
+      } catch (error) {
+        statusBox.textContent = 'Не удалось сохранить знание.';
+      } finally {
+        button.disabled = false;
+      }
+    }
+    const knowledgePaging = {
+      active: {cursor: null, next: null, stack: [], page: 1},
+      inactive: {cursor: null, next: null, stack: [], page: 1}
+    };
+    function resetKnowledgePagination() {
+      Object.values(knowledgePaging).forEach(paging => { paging.cursor = null; paging.next = null; paging.stack = []; paging.page = 1; });
+      updateKnowledgePagination();
+    }
+    function updateKnowledgePagination() {
+      const wrapper = document.getElementById('knowledgePagination');
+      if (!wrapper) return;
+      const showInactive = document.getElementById('knowledgeShowInactive')?.checked;
+      const groups = showInactive ? ['active', 'inactive'] : ['active'];
+      const page = Math.max(...groups.map(group => knowledgePaging[group].page));
+      const hasPrevious = groups.some(group => knowledgePaging[group].stack.length > 0);
+      const hasNext = groups.some(group => Boolean(knowledgePaging[group].next));
+      wrapper.hidden = !hasPrevious && !hasNext;
+      document.getElementById('knowledgePageLabel').textContent = 'Страница ' + page;
+      document.getElementById('knowledgePrev').disabled = !hasPrevious;
+      document.getElementById('knowledgeNext').disabled = !hasNext;
+    }
+    async function changeKnowledgePage(direction) {
+      const showInactive = document.getElementById('knowledgeShowInactive')?.checked;
+      const groups = showInactive ? ['active', 'inactive'] : ['active'];
+      if (direction > 0 && !groups.some(group => knowledgePaging[group].next)) return;
+      if (direction < 0 && !groups.some(group => knowledgePaging[group].stack.length)) return;
+      groups.forEach(group => {
+        const paging = knowledgePaging[group];
+        if (direction > 0) {
+          if (!paging.next) return;
+          paging.stack.push(paging.cursor);
+          paging.cursor = paging.next;
+          paging.page += 1;
+        } else {
+          if (!paging.stack.length) return;
+          paging.cursor = paging.stack.pop() || null;
+          paging.page = Math.max(1, paging.page - 1);
+        }
+        paging.next = null;
+      });
+      await loadKnowledge();
+    }
+    async function loadKnowledge() {
+      const container = document.getElementById('knowledgeItems');
+      if (!container) return;
+      container.innerHTML = '<div class="muted">Загрузка…</div>';
+      const showInactive = document.getElementById('knowledgeShowInactive')?.checked;
+      const groups = showInactive ? ['active', 'inactive'] : ['active'];
+      const urls = groups.map(group => {
+        const paging = knowledgePaging[group];
+        const params = new URLSearchParams({active: String(group === 'active'), limit: '20'});
+        if (paging.cursor) params.set('cursor', paging.cursor);
+        return '/api/v1/knowledge?' + params.toString();
+      });
+      const responses = await Promise.all(urls.map(url => apiFetch(url)));
+      const payloads = await Promise.all(responses.map(response => response.json().catch(() => ({}))));
+      if (responses.some(response => !response.ok)) {
+        const failed = responses.findIndex(response => !response.ok);
+        container.innerHTML = '<p class="error">' + escapeHtml(payloads[failed]?.detail || 'Не удалось загрузить знания.') + '</p>';
+        updateKnowledgePagination();
+        return;
+      }
+      payloads.forEach((payload, index) => {
+        knowledgePaging[groups[index]].next = Array.isArray(payload) ? null : (payload.next_cursor || null);
+      });
+      const items = payloads.flatMap(payload => Array.isArray(payload) ? payload : (payload.items || []));
+      const unique = Array.from(new Map(items.map(item => [item.id, item])).values()).sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
+      if (!unique.length) {
+        container.innerHTML = '<div class="jobs-empty"><strong>Знаний пока нет</strong><span>Добавьте первое знание слева.</span></div>';
+        updateKnowledgePagination();
+        return;
+      }
+      const kindLabels = {user_note: 'Заметка', user_fact: 'Факт'};
+      container.innerHTML = unique.map(item => {
+        const status = item.active ? '<span class="knowledge-status is-active">В поиске</span>' : '<span class="knowledge-status is-inactive">Исключено</span>';
+        const toggleLabel = item.active ? 'Исключить' : 'Вернуть в поиск';
+        const source = item.source ? ' · ' + escapeHtml(item.source) : '';
+        return '<article class="knowledge-item"><div class="knowledge-item-heading"><div><strong>' + escapeHtml(kindLabels[item.kind] || item.kind || 'Знание') + '</strong><small>Ревизия ' + escapeHtml(item.revision || 1) + source + '</small></div>' + status + '</div><p>' + escapeHtml(item.text || '') + '</p><div class="knowledge-item-meta"><span>' + escapeHtml(formatDateTime(item.updated_at)) + '</span><span>' + (item.streamer_id ? 'Привязано к стримеру' : 'Общая область') + '</span><button type="button" onclick="editKnowledge(\'' + escapeHtml(item.id) + '\',' + Number(item.revision || 1) + ')">Изменить</button><button type="button" class="knowledge-toggle" onclick="toggleKnowledge(\'' + escapeHtml(item.id) + '\',' + Number(item.revision || 1) + ',' + (item.active ? 'false' : 'true') + ')">' + toggleLabel + '</button><button type="button" onclick="toggleKnowledgeHistory(\'' + escapeHtml(item.id) + '\', this)">История</button></div><div id="knowledge-history-' + escapeHtml(item.id) + '" class="knowledge-history" hidden></div></article>';
+      }).join('');
+      updateKnowledgePagination();
+    }
+    async function toggleKnowledgeHistory(itemId, button) {
+      const panel = document.getElementById('knowledge-history-' + itemId);
+      if (!panel) return;
+      if (!panel.hidden) {
+        panel.hidden = true;
+        button.textContent = 'История';
+        return;
+      }
+      panel.hidden = false;
+      button.textContent = 'Скрыть историю';
+      panel.innerHTML = '<div class="muted">Загрузка истории…</div>';
+      const response = await apiFetch('/api/v1/knowledge/' + encodeURIComponent(itemId) + '/revisions');
+      const payload = await response.json().catch(() => []);
+      if (!response.ok) {
+        panel.innerHTML = '<span class="error">' + escapeHtml(payload.detail || 'Не удалось загрузить историю.') + '</span>';
+        return;
+      }
+      const revisions = Array.isArray(payload) ? payload : (payload.items || []);
+      panel.innerHTML = revisions.length
+        ? revisions.map(revision => '<div class="knowledge-history-item"><strong>Ревизия ' + escapeHtml(revision.revision) + '</strong><span>' + escapeHtml(formatDateTime(revision.created_at)) + '</span><span>' + (revision.active ? 'В поиске' : 'Исключено') + '</span><p>' + escapeHtml(revision.text || '') + '</p></div>').join('')
+        : '<span class="muted">История пока пуста.</span>';
+    }
+    async function editKnowledge(itemId, revision) {
+      const currentResponse = await apiFetch('/api/v1/knowledge/' + encodeURIComponent(itemId));
+      const current = await currentResponse.json().catch(() => ({}));
+      const text = window.prompt('Измените текст знания:', current.text || '');
+      if (text === null || !text.trim()) return;
+      const statusBox = document.getElementById('knowledgeStatus');
+      const response = await apiFetch('/api/v1/knowledge/' + encodeURIComponent(itemId), {method: 'PATCH', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({text: text.trim(), expected_revision: revision})});
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) { statusBox.textContent = body.detail || 'Не удалось изменить знание.'; return; }
+      statusBox.textContent = 'Изменение сохранено. Запускаем индексацию…';
+      await loadKnowledge();
+      await watchKnowledgeJob(body.job_id);
+    }
+    async function toggleKnowledge(itemId, revision, active) {
+      const action = active ? 'вернуть знание в поиск' : 'исключить знание из поиска';
+      if (!window.confirm('Подтвердить: ' + action + '?')) return;
+      const statusBox = document.getElementById('knowledgeStatus');
+      const response = await apiFetch('/api/v1/knowledge/' + encodeURIComponent(itemId), {method: 'PATCH', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({active, expected_revision: revision})});
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) { statusBox.textContent = body.detail || 'Не удалось изменить состояние знания.'; return; }
+      statusBox.textContent = active ? 'Знание возвращено. Индексация запущена…' : 'Знание исключено. Обновляем индекс…';
+      await loadKnowledge();
+      await watchKnowledgeJob(body.job_id);
     }
     async function loadAnalyses() {
       const params = new URLSearchParams({limit: String(jobsPageSize)});
@@ -679,7 +1280,16 @@
       if (selectedStatus) params.set('status', selectedStatus);
       if (jobsCursor) params.set('cursor', jobsCursor);
       const response = await apiFetch('/api/v1/jobs?' + params.toString());
-      const payload = await response.json();
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        document.getElementById('jobsTotal').textContent = '—';
+        document.getElementById('jobsActive').textContent = '—';
+        document.getElementById('jobsCompleted').textContent = '—';
+        document.getElementById('jobsFailed').textContent = '—';
+        document.getElementById('jobs').innerHTML = '<div class="jobs-empty"><strong>Не удалось загрузить задания</strong><span>' + escapeHtml(payload.detail || 'Проверьте соединение с сервером.') + '</span></div>';
+        updateJobsPagination(false, false);
+        return;
+      }
       let items = Array.isArray(payload) ? payload : (payload.items || []);
       jobsNextCursor = Array.isArray(payload) ? null : payload.next_cursor;
       const count = status => items.filter(item => item.status === status).length;
@@ -748,6 +1358,7 @@
         document.getElementById('answer').textContent = body.error || body.detail || 'Не удалось открыть вопрос.';
         return;
       }
+      if (body.conversation_id) activeConversationId = body.conversation_id;
       if (body.status === 'completed') renderQuestionAnswer(body);
       else if (body.status === 'queued' || body.status === 'running') watchQuestion(questionId);
       else document.getElementById('answer').textContent = body.error || body.detail || 'Ответ не сформирован.';
@@ -764,10 +1375,13 @@
       const response = await apiFetch('/api/v1/conversations/' + encodeURIComponent(conversationId));
       const body = await response.json();
       if (!response.ok) return;
+      activeConversationId = conversationId;
       const messages = Array.isArray(body.questions) ? body.questions : [];
       const last = messages[messages.length - 1];
       if (last) {
         document.getElementById('question').value = last.question || '';
+        if (last.mode) document.getElementById('questionMode').value = last.mode;
+        if (document.getElementById('questionProfile')) document.getElementById('questionProfile').value = last.profile_id || '';
         if (last.status === 'completed') renderQuestionAnswer(last);
         else document.getElementById('answer').textContent = 'Последний вопрос ещё не завершён: ' + (last.status || 'в обработке');
       }
@@ -798,7 +1412,12 @@
     }
     async function loadAssets() {
       const response = await apiFetch('/api/v1/assets?limit=100');
-      const payload = await response.json();
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        document.getElementById('assets').innerHTML = '<div class="jobs-empty"><strong>Не удалось загрузить материалы</strong><span>' + escapeHtml(payload.detail || 'Проверьте соединение с сервером.') + '</span></div>';
+        updateAssetsPagination(0, 0);
+        return;
+      }
       const items = Array.isArray(payload) ? payload : (payload.items || []);
       const container = document.getElementById('assets');
       if (!items.length) {
@@ -814,9 +1433,21 @@
           ? '<small class="error">' + escapeHtml(item.technical_warnings.join(' ')) + '</small>' : '';
         const preview = item.media_type.startsWith('video/')
           ? '<a href="#" onclick="openProtectedMedia(\'/api/v1/assets/' + encodeURIComponent(item.id) + '/content\'); return false;">Открыть видео</a>' : '—';
-        return '<tr><td><strong>' + escapeHtml(item.title || 'Без названия') + '</strong><small>' + escapeHtml(item.filename || '—') + '</small><small>' + escapeHtml((item.width || '—') + '×' + (item.height || '—')) + ' · ' + escapeHtml(item.video_codec || item.media_type) + '</small>' + warnings + '</td><td><span class="job-status status-' + escapeHtml(item.status) + '">' + escapeHtml(item.status) + '</span></td><td>' + formatDuration(item.duration_sec) + '</td><td>' + escapeHtml(formatBytes(item.size_bytes)) + '</td><td>' + preview + '</td></tr>';
+        const actions = '<div class="materials-actions">' + preview + '<button type="button" class="danger-action" onclick="deleteAsset(\'' + escapeHtml(item.id) + '\',\'' + escapeHtml(item.title || item.filename || 'материал') + '\')">Удалить</button></div>';
+        return '<tr><td><strong>' + escapeHtml(item.title || 'Без названия') + '</strong><small>' + escapeHtml(item.filename || '—') + '</small><small>' + escapeHtml((item.width || '—') + '×' + (item.height || '—')) + ' · ' + escapeHtml(item.video_codec || item.media_type) + '</small>' + warnings + '</td><td><span class="job-status status-' + escapeHtml(item.status) + '">' + escapeHtml(item.status) + '</span></td><td>' + formatDuration(item.duration_sec) + '</td><td>' + escapeHtml(formatBytes(item.size_bytes)) + '</td><td>' + actions + '</td></tr>';
       }).join('') + '</tbody></table>';
       updateAssetsPagination(items.length, totalPages);
+    }
+    async function deleteAsset(assetId, title) {
+      if (!window.confirm('Удалить материал «' + title + '» и связанные результаты?')) return;
+      const response = await apiFetch('/api/v1/assets/' + encodeURIComponent(assetId), {method: 'DELETE'});
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({}));
+        alert(body.detail || 'Не удалось удалить материал.');
+        return;
+      }
+      await loadAssets();
+      await loadAnalyses();
     }
     function updateAssetsPagination(totalItems, totalPages) {
       document.getElementById('assetsPageLabel').textContent = totalItems ? 'Страница ' + assetsPage + ' из ' + totalPages : 'Нет материалов';
@@ -883,7 +1514,17 @@
         ? '<div class="result-block"><h3>Транскрипция речи</h3><p class="result-pre">' + escapeHtml(transcript) + '</p></div>'
         : '<div class="result-block"><h3>Транскрипция речи</h3><p class="muted">Речь не обнаружена или транскрипция недоступна.</p></div>';
       const warningsHtml = '<div class="result-block"><h3>Предупреждения</h3><p class="' + (warnings.length ? 'error' : 'muted') + '">' + escapeHtml(warnings.join(' ') || 'Нет') + '</p></div>';
-      result.innerHTML = '<div class="result-block"><h3>Резюме</h3><p class="result-pre">' + escapeHtml(analysis.summary || 'Резюме пока отсутствует.') + '</p></div>' + transcriptHtml + eventsHtml + warningsHtml +
+      const structured = analysis.structured_result && typeof analysis.structured_result === 'object' ? analysis.structured_result : {};
+      const evidence = structured.evidence && typeof structured.evidence === 'object' ? structured.evidence : {};
+      const synthesis = structured.synthesis && typeof structured.synthesis === 'object' ? structured.synthesis : {};
+      const synthesisHtml = synthesis.status === 'completed'
+        ? '<div class="result-block"><h3>Объединение результатов</h3><p class="muted">Речь, визуальные наблюдения и звуковые события объединены с указанием происхождения.</p><div class="evidence-list">' +
+          ['visual', 'speech', 'audio'].map(kind => {
+            const item = evidence[kind] && typeof evidence[kind] === 'object' ? evidence[kind] : {};
+            const labels = {visual: 'Изображение', speech: 'Речь', audio: 'Звук'};
+            return '<div class="evidence-item"><span>' + labels[kind] + '</span><span class="muted">' + escapeHtml(item.status || 'нет данных') + '</span></div>';
+          }).join('') + '</div></div>' : '';
+      result.innerHTML = '<div class="result-block"><h3>Резюме</h3><p class="result-pre">' + escapeHtml(analysis.summary || 'Резюме пока отсутствует.') + '</p></div>' + transcriptHtml + eventsHtml + synthesisHtml + warningsHtml +
         '<div class="result-links"><button type="button" onclick="loadEvidence(\'segments\')">Сегменты</button><button type="button" onclick="loadEvidence(\'events\')">События</button><button type="button" onclick="loadEvidence(\'frames\')">Кадры</button></div>';
       document.getElementById('evidence').innerHTML = '';
       document.getElementById('revisionHistory').hidden = true;
@@ -915,23 +1556,83 @@
       await loadAnalyses();
       await loadRevisionHistory();
     }
-    async function loadEvidence(kind) {
+    async function loadEvidence(kind, reset = true) {
       if (!currentAnalysisId) return;
+      const paging = evidencePaging[kind] || (evidencePaging[kind] = {cursor: null, next: null, stack: [], page: 1});
+      if (reset) {
+        paging.cursor = null;
+        paging.next = null;
+        paging.stack = [];
+        paging.page = 1;
+      }
       const box = document.getElementById('evidence');
       box.innerHTML = '<div class="muted">Загружаем данные…</div>';
-      const response = await apiFetch('/api/v1/analyses/' + encodeURIComponent(currentAnalysisId) + '/' + kind + '?limit=100');
+      const params = new URLSearchParams({limit: '20'});
+      if (paging.cursor) params.set('cursor', paging.cursor);
+      const response = await apiFetch('/api/v1/analyses/' + encodeURIComponent(currentAnalysisId) + '/' + kind + '?' + params.toString());
       const body = await response.json();
       if (!response.ok) { box.innerHTML = '<p class="error">' + escapeHtml(body.detail || 'Не удалось загрузить данные.') + '</p>'; return; }
       const items = Array.isArray(body.items) ? body.items : [];
+      paging.next = body.next_cursor || null;
       if (!items.length) { box.innerHTML = '<div class="result-block"><h3>' + escapeHtml(kind === 'segments' ? 'Сегменты' : kind === 'events' ? 'События' : 'Кадры') + '</h3><p class="muted">Нет сохранённых элементов.</p></div>'; return; }
+      currentEvidenceItems[kind] = {};
+      items.forEach(item => { currentEvidenceItems[kind][item.id] = item; });
       const title = kind === 'segments' ? 'Сегменты транскрипции' : kind === 'events' ? 'События' : 'Кадры';
+      const pagination = '<div class="evidence-pagination"><button type="button" onclick="changeEvidencePage(\'' + kind + '\',-1)" ' + (paging.stack.length ? '' : 'disabled') + '>Назад</button><span>Страница ' + paging.page + '</span><button type="button" onclick="changeEvidencePage(\'' + kind + '\',1)" ' + (paging.next ? '' : 'disabled') + '>Вперёд</button></div>';
       box.innerHTML = '<div class="result-block"><h3>' + title + '</h3><div class="evidence-list">' + items.map(item => {
         const time = item.timestamp_sec !== undefined ? formatSourceTime(item.timestamp_sec) : (item.start_sec !== null && item.start_sec !== undefined ? formatSourceTime(item.start_sec) + (item.end_sec !== null && item.end_sec !== undefined ? '–' + formatSourceTime(item.end_sec) : '') : '');
         const text = kind === 'segments' ? item.text : kind === 'events' ? item.label : ('Кадр ' + (time || 'без таймкода'));
         const detail = kind === 'events' && item.category ? ' · ' + item.category : '';
         const frameLink = kind === 'frames' ? '<a href="#" onclick="openProtectedMedia(\'/api/v1/analyses/' + encodeURIComponent(currentAnalysisId) + '/frames/' + encodeURIComponent(item.id) + '/content\'); return false;">Открыть кадр</a>' : '';
-        return '<div class="evidence-item"><span class="evidence-time">' + escapeHtml(time || '—') + '</span><span>' + (kind === 'frames' ? frameLink : escapeHtml(text || '—') + escapeHtml(detail)) + '</span></div>';
-      }).join('') + '</div></div>';
+        const editLink = kind === 'frames' ? '' : '<button type="button" class="evidence-edit" onclick="editEvidence(\'' + kind + '\',\'' + escapeHtml(item.id) + '\')">Изменить</button>';
+        return '<div class="evidence-item"><span class="evidence-time">' + escapeHtml(time || '—') + '</span><span>' + (kind === 'frames' ? frameLink : escapeHtml(text || '—') + escapeHtml(detail) + '<span class="evidence-actions">' + editLink + '</span>') + '</span></div>';
+      }).join('') + '</div>' + pagination + '</div>';
+    }
+    function changeEvidencePage(kind, direction) {
+      const paging = evidencePaging[kind];
+      if (!paging) return;
+      if (direction > 0 && paging.next) {
+        paging.stack.push(paging.cursor);
+        paging.cursor = paging.next;
+        paging.page += 1;
+        loadEvidence(kind, false);
+      } else if (direction < 0 && paging.stack.length) {
+        paging.cursor = paging.stack.pop() || null;
+        paging.page = Math.max(1, paging.page - 1);
+        loadEvidence(kind, false);
+      }
+    }
+    async function editEvidence(kind, itemId) {
+      const item = currentEvidenceItems[kind] && currentEvidenceItems[kind][itemId];
+      if (!item) return;
+      const isSegment = kind === 'segments';
+      const field = isSegment ? 'текст сегмента' : 'название события';
+      const currentValue = isSegment ? (item.text || '') : (item.label || '');
+      const value = window.prompt('Исправьте ' + field + ':', currentValue);
+      if (value === null || !value.trim()) return;
+      const corrected = isSegment
+        ? {text: value.trim(), start_sec: item.start_sec, end_sec: item.end_sec, language: item.language, speaker_id: item.speaker_id, evidence_kind: item.evidence_kind}
+        : {label: value.trim(), category: item.category, start_sec: item.start_sec, end_sec: item.end_sec, score: item.score, evidence_kind: item.evidence_kind, details: item.details};
+      const response = await apiFetch('/api/v1/feedback', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({target_type: isSegment ? 'segment' : 'event', target_id: itemId, action: 'correct', expected_revision: item.revision || 1, corrected_value: corrected})
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) return alert(body.detail || 'Не удалось сохранить исправление.');
+      alert(body.job_id ? 'Исправление сохранено. Результат переиндексируется.' : 'Исправление сохранено.');
+      await showAnalysis(currentAnalysisId);
+      if (body.job_id) await waitForIndexJob(body.job_id);
+      await loadEvidence(kind);
+      await loadAnalyses();
+    }
+    async function waitForIndexJob(jobId) {
+      for (let attempt = 0; attempt < 300; attempt += 1) {
+        const response = await apiFetch('/api/v1/jobs/' + encodeURIComponent(jobId));
+        const body = await response.json().catch(() => ({}));
+        if (!response.ok || ['completed', 'failed', 'cancelled'].includes(body.status)) return body;
+        await new Promise(resolve => setTimeout(resolve, 800));
+      }
+      return null;
     }
     async function sendFeedback(action) {
       if (!currentAnalysisId) return;
@@ -971,16 +1672,20 @@
     function escapeHtml(value) {
       return String(value).replace(/[&<>'"]/g, character => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[character]));
     }
-    loadAnalyses();
-    loadAssets();
-    loadConversations();
-    loadQuestionImages();
-    loadStreamers();
-    loadProfiles();
-    setInterval(loadAnalyses, 3000);
-    setInterval(loadAssets, 5000);
-    setInterval(loadConversations, 5000);
-    setInterval(loadQuestionImages, 5000);
+    function refreshAuthenticatedData() {
+      if (!hasApiToken()) return;
+      loadAnalyses();
+      loadAssets();
+      loadConversations();
+      loadQuestionImages();
+      loadStreamers();
+      loadProfiles();
+    }
+    refreshAuthenticatedData();
+    setInterval(() => { if (hasApiToken()) loadAnalyses(); }, 3000);
+    setInterval(() => { if (hasApiToken()) loadAssets(); }, 5000);
+    setInterval(() => { if (hasApiToken()) loadConversations(); }, 5000);
+    setInterval(() => { if (hasApiToken()) loadQuestionImages(); }, 5000);
   </script>
 </body>
 </html>

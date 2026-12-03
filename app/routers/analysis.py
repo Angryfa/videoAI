@@ -27,6 +27,7 @@ class AnalysisRouterDependencies:
     idempotency_hash: Callable[[Any], str]
     cached_idempotent_response: Callable[[Optional[str], str, str], Optional[dict[str, Any]]]
     store_idempotent_response: Callable[[Optional[str], str, str, dict[str, Any]], None]
+    release_idempotent_response: Callable[[Optional[str], str, str], None]
     ensure_queue_capacity: Callable[[], None]
     model_config: Callable[[], dict[str, Any]]
     model_config_revision: Callable[[dict[str, Any]], str]
@@ -44,37 +45,50 @@ def build_analysis_router(deps: AnalysisRouterDependencies) -> APIRouter:
         cached = deps.cached_idempotent_response(idempotency_key, "/api/v1/analyses", request_hash)
         if cached is not None:
             return cached
-        deps.ensure_queue_capacity()
-        timestamp = deps.now_factory()
-        analysis_id = str(uuid.uuid4())
-        job_id = str(uuid.uuid4())
-        settings = deps.model_config()
-        profile_revision = None
-        with deps.db_factory() as connection:
-            asset = connection.execute("SELECT id FROM assets WHERE id = ?", (payload.asset_id,)).fetchone()
-            if not asset:
-                raise HTTPException(404, "Материал не найден.")
-            if payload.profile_id and not connection.execute("SELECT 1 FROM profiles WHERE id = ?", (payload.profile_id,)).fetchone():
-                raise HTTPException(404, "Профиль анализа не найден.")
-            if payload.profile_id:
-                profile_revision = connection.execute("SELECT revision FROM profiles WHERE id = ?", (payload.profile_id,)).fetchone()[0]
-            connection.execute(
-                """INSERT INTO analyses
-                   (id, asset_id, profile_id, model_id, model_revision, profile_revision,
-                    processing_config, status, transcript, summary, warnings, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', '', '', '[]', ?, ?)""",
-                (analysis_id, payload.asset_id, payload.profile_id, settings.get("model"),
-                 deps.model_config_revision(settings), profile_revision,
-                 json.dumps(settings, ensure_ascii=False, sort_keys=True), timestamp, timestamp),
-            )
-            connection.execute(
-                """INSERT INTO jobs (id, type, analysis_id, status, stage, progress, attempt, created_at, updated_at)
-                   VALUES (?, 'analysis', ?, 'queued', 'queued', ?, 1, ?, ?)""",
-                (job_id, analysis_id, json.dumps({"processed_units": 0, "total_units": 4}), timestamp, timestamp),
-            )
-        response = {"analysis_id": analysis_id, "job_id": job_id, "status": "queued", "profile_id": payload.profile_id}
-        deps.store_idempotent_response(idempotency_key, "/api/v1/analyses", request_hash, response)
-        return response
+        try:
+            deps.ensure_queue_capacity()
+            timestamp = deps.now_factory()
+            analysis_id = str(uuid.uuid4())
+            job_id = str(uuid.uuid4())
+            settings = deps.model_config()
+            profile_revision = None
+            with deps.db_factory() as connection:
+                asset = connection.execute("SELECT id FROM assets WHERE id = ?", (payload.asset_id,)).fetchone()
+                if not asset:
+                    raise HTTPException(404, "Материал не найден.")
+                if payload.profile_id and not connection.execute("SELECT 1 FROM profiles WHERE id = ?", (payload.profile_id,)).fetchone():
+                    raise HTTPException(404, "Профиль анализа не найден.")
+                if payload.profile_id:
+                    profile_revision = connection.execute("SELECT revision FROM profiles WHERE id = ?", (payload.profile_id,)).fetchone()[0]
+                connection.execute(
+                    """INSERT INTO analyses
+                       (id, asset_id, profile_id, model_id, model_revision, profile_revision,
+                        processing_config, status, transcript, summary, warnings, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', '', '', '[]', ?, ?)""",
+                    (analysis_id, payload.asset_id, payload.profile_id, settings.get("model"),
+                     deps.model_config_revision(settings), profile_revision,
+                     json.dumps(settings, ensure_ascii=False, sort_keys=True), timestamp, timestamp),
+                )
+                connection.execute(
+                    """INSERT INTO jobs (id, type, analysis_id, dedupe_key, status, stage, progress, attempt, created_at, updated_at)
+                       VALUES (?, 'analysis', ?, ?, 'queued', 'queued', ?, 1, ?, ?)""",
+                    (job_id, analysis_id, f"analysis:{analysis_id}", json.dumps({"processed_units": 0, "total_units": 4}), timestamp, timestamp),
+                )
+            response = {
+                "analysis_id": analysis_id,
+                "job_id": job_id,
+                "status": "queued",
+                "profile_id": payload.profile_id,
+                "profile_revision": profile_revision,
+                "model_id": settings.get("model"),
+                "model_revision": deps.model_config_revision(settings),
+                "processing_config": settings,
+            }
+            deps.store_idempotent_response(idempotency_key, "/api/v1/analyses", request_hash, response)
+            return response
+        except Exception:
+            deps.release_idempotent_response(idempotency_key, "/api/v1/analyses", request_hash)
+            raise
 
     def job_payload(row: sqlite3.Row) -> dict[str, Any]:
         item = deps.row_dict(row)
@@ -154,13 +168,57 @@ def build_analysis_router(deps: AnalysisRouterDependencies) -> APIRouter:
     @router.post("/api/v1/jobs/{job_id}/retry", status_code=202, tags=["Анализ"], summary="Повторить ошибочное задание")
     def retry_job(job_id: str) -> dict[str, Any]:
         timestamp = deps.now_factory()
-        new_job_id = str(uuid.uuid4())
         with deps.db_factory() as connection:
             row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
             if not row:
                 raise HTTPException(404, "Задание не найдено.")
             if row["status"] not in {"failed", "cancelled"}:
                 raise HTTPException(409, "Повторить можно только ошибочное или отменённое задание.")
+            if row["analysis_id"]:
+                resource_key = f"analysis:{row['analysis_id']}"
+                analysis = connection.execute(
+                    "SELECT review_status FROM analyses WHERE id = ?", (row["analysis_id"],)
+                ).fetchone()
+                if analysis and analysis["review_status"] in {"confirmed", "corrected"}:
+                    raise HTTPException(409, "Подтверждённый результат нельзя перезаписывать повторной обработкой.")
+            elif row["question_id"]:
+                resource_key = f"question:{row['question_id']}"
+            else:
+                resource_key = None
+            if resource_key:
+                active = connection.execute(
+                    """SELECT id, status FROM jobs
+                       WHERE dedupe_key = ? AND status IN ('queued', 'running')
+                       ORDER BY created_at ASC, id ASC LIMIT 1""",
+                    (resource_key,),
+                ).fetchone()
+                if active:
+                    return {
+                        "job_id": active["id"],
+                        "analysis_id": row["analysis_id"],
+                        "question_id": row["question_id"],
+                        "status": active["status"],
+                        "deduplicated": True,
+                    }
+        # Do not let a retry bypass the same queue limit as a new task.
+        deps.ensure_queue_capacity()
+        new_job_id = str(uuid.uuid4())
+        with deps.db_factory() as connection:
+            # Re-read after the capacity check: another request may have
+            # queued a retry in the meantime.
+            row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if not row or row["status"] not in {"failed", "cancelled"}:
+                raise HTTPException(409, "Это задание уже повторно поставлено в очередь.")
+            resource_key = f"analysis:{row['analysis_id']}" if row["analysis_id"] else (
+                f"question:{row['question_id']}" if row["question_id"] else None
+            )
+            if resource_key:
+                active = connection.execute(
+                    "SELECT id, status FROM jobs WHERE dedupe_key = ? AND status IN ('queued', 'running') LIMIT 1",
+                    (resource_key,),
+                ).fetchone()
+                if active:
+                    return {"job_id": active["id"], "analysis_id": row["analysis_id"], "question_id": row["question_id"], "status": active["status"], "deduplicated": True}
             if row["analysis_id"]:
                 connection.execute(
                     "UPDATE analyses SET status = 'queued', summary = '', structured_result = '{}', warnings = '[]', updated_at = ? WHERE id = ?",
@@ -173,12 +231,25 @@ def build_analysis_router(deps: AnalysisRouterDependencies) -> APIRouter:
                 )
             elif row["type"] != "index_update":
                 raise HTTPException(422, "У этого задания нет связанного ресурса.")
-            connection.execute(
-                """INSERT INTO jobs
-                   (id, type, analysis_id, question_id, payload_json, status, stage, progress, attempt, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, 'queued', 'queued', ?, ?, ?, ?)""",
-                (new_job_id, row["type"], row["analysis_id"], row["question_id"], row["payload_json"] or "{}", json.dumps({"processed_units": 0, "total_units": 1}), row["attempt"] + 1, timestamp, timestamp),
-            )
+            try:
+                connection.execute(
+                    """INSERT INTO jobs
+                       (id, type, analysis_id, question_id, payload_json, dedupe_key, status, stage, progress, attempt, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, 'queued', 'queued', ?, ?, ?, ?)""",
+                    (new_job_id, row["type"], row["analysis_id"], row["question_id"], row["payload_json"] or "{}", resource_key, json.dumps({"processed_units": 0, "total_units": 1}), row["attempt"] + 1, timestamp, timestamp),
+                )
+            except sqlite3.IntegrityError:
+                # The partial unique index closes the last race between the
+                # second read and this INSERT.  Return the winner's job
+                # instead of exposing a 500 to a duplicate retry request.
+                if resource_key:
+                    active = connection.execute(
+                        "SELECT id, status FROM jobs WHERE dedupe_key = ? AND status IN ('queued', 'running') LIMIT 1",
+                        (resource_key,),
+                    ).fetchone()
+                    if active:
+                        return {"job_id": active["id"], "analysis_id": row["analysis_id"], "question_id": row["question_id"], "status": active["status"], "deduplicated": True}
+                raise
         return {"job_id": new_job_id, "analysis_id": row["analysis_id"], "question_id": row["question_id"], "status": "queued"}
 
     @router.get("/api/v1/analyses", tags=["Анализ"], summary="Получить список заданий анализа")
@@ -278,7 +349,9 @@ def build_analysis_router(deps: AnalysisRouterDependencies) -> APIRouter:
     def restore_analysis_revision(analysis_id: str, revision: int) -> dict[str, Any]:
         if revision < 1:
             raise HTTPException(422, "Номер ревизии должен быть положительным.")
+        deps.ensure_queue_capacity()
         timestamp = deps.now_factory()
+        index_job_id = str(uuid.uuid4())
         with deps.db_factory() as connection:
             analysis = connection.execute("SELECT id, revision FROM analyses WHERE id = ?", (analysis_id,)).fetchone()
             if not analysis:
@@ -289,6 +362,21 @@ def build_analysis_router(deps: AnalysisRouterDependencies) -> APIRouter:
             ).fetchone()
             if not source:
                 raise HTTPException(404, "Ревизия не найдена.")
+            active_index = connection.execute(
+                """SELECT id, status FROM jobs
+                   WHERE dedupe_key = ? AND status IN ('queued', 'running')
+                   ORDER BY created_at ASC, id ASC LIMIT 1""",
+                (f"index:analysis:{analysis_id}",),
+            ).fetchone()
+            if active_index:
+                return {
+                    "analysis_id": analysis_id,
+                    "status": "restored",
+                    "index_job_id": active_index["id"],
+                    "index_status": active_index["status"],
+                    "restored_from_revision": revision,
+                    "deduplicated": True,
+                }
             next_revision = int(analysis["revision"] or 1) + 1
             connection.execute(
                 """UPDATE analyses
@@ -306,11 +394,25 @@ def build_analysis_router(deps: AnalysisRouterDependencies) -> APIRouter:
                 (str(uuid.uuid4()), analysis_id, next_revision, source["summary"], source["structured_result"],
                  source["transcript"], source["audio_events"], source["warnings"], timestamp),
             )
+            connection.execute(
+                """INSERT INTO jobs
+                   (id, type, dedupe_key, status, stage, progress, payload_json, attempt, created_at, updated_at)
+                   VALUES (?, 'index_update', ?, 'queued', 'queued', ?, ?, 1, ?, ?)""",
+                (
+                    index_job_id,
+                    f"index:analysis:{analysis_id}",
+                    json.dumps({"processed_units": 0, "total_units": 1}),
+                    json.dumps({"target_type": "analysis", "target_id": analysis_id}),
+                    timestamp,
+                    timestamp,
+                ),
+            )
             current = connection.execute("SELECT summary, revision, review_status FROM analyses WHERE id = ?", (analysis_id,)).fetchone()
-        deps.reindex_analysis(analysis_id)
         return {
             "analysis_id": analysis_id,
             "status": "restored",
+            "index_job_id": index_job_id,
+            "index_status": "queued",
             "restored_from_revision": revision,
             "revision": current["revision"],
             "review_status": current["review_status"],

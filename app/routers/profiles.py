@@ -89,6 +89,34 @@ def build_profile_router(deps: ProfileRouterDependencies) -> APIRouter:
             result.append(item)
         return result
 
+    @router.post("/api/v1/profiles/{profile_id}/revisions/{revision}/restore", tags=["Профили"], summary="Восстановить ревизию профиля анализа")
+    def restore_profile_revision(profile_id: str, revision: int) -> dict[str, Any]:
+        timestamp = deps.now_factory()
+        with deps.db_factory() as connection:
+            current = connection.execute("SELECT * FROM profiles WHERE id = ?", (profile_id,)).fetchone()
+            if not current:
+                raise HTTPException(404, "Профиль не найден.")
+            source = connection.execute(
+                "SELECT * FROM profile_revisions WHERE profile_id = ? AND revision = ?",
+                (profile_id, revision),
+            ).fetchone()
+            if not source:
+                raise HTTPException(404, "Ревизия профиля не найдена.")
+            next_revision = int(current["revision"] or 1) + 1
+            connection.execute(
+                """INSERT INTO profile_revisions
+                   (id, profile_id, revision, name, instructions, categories, language, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (str(uuid.uuid4()), profile_id, next_revision, source["name"], source["instructions"], source["categories"], source["language"], timestamp),
+            )
+            connection.execute(
+                """UPDATE profiles
+                   SET name = ?, instructions = ?, categories = ?, language = ?, revision = ?, updated_at = ?
+                   WHERE id = ?""",
+                (source["name"], source["instructions"], source["categories"], source["language"], next_revision, timestamp, profile_id),
+            )
+        return {"status": "restored", "restored_from_revision": revision, "revision": next_revision, "profile": get_profile(profile_id)}
+
     @router.patch("/api/v1/profiles/{profile_id}", tags=["Профили"], summary="Изменить профиль анализа")
     def update_profile(profile_id: str, payload: ProfileUpdate) -> dict[str, Any]:
         changes = payload.model_dump(exclude_unset=True)
