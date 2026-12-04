@@ -20,6 +20,7 @@ def create_schema(connection: sqlite3.Connection) -> None:
             aliases TEXT NOT NULL DEFAULT '[]',
             channels TEXT NOT NULL DEFAULT '[]',
             description TEXT NOT NULL DEFAULT '',
+            author_id TEXT,
             revision INTEGER NOT NULL DEFAULT 1,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
@@ -32,6 +33,7 @@ def create_schema(connection: sqlite3.Connection) -> None:
             aliases TEXT NOT NULL DEFAULT '[]',
             channels TEXT NOT NULL DEFAULT '[]',
             description TEXT NOT NULL DEFAULT '',
+            author_id TEXT,
             created_at TEXT NOT NULL,
             FOREIGN KEY(streamer_id) REFERENCES streamers(id)
         );
@@ -42,6 +44,11 @@ def create_schema(connection: sqlite3.Connection) -> None:
             instructions TEXT NOT NULL DEFAULT '',
             categories TEXT NOT NULL DEFAULT '[]',
             language TEXT NOT NULL DEFAULT 'ru',
+            topics TEXT NOT NULL DEFAULT '[]',
+            entities TEXT NOT NULL DEFAULT '[]',
+            term_dictionary TEXT NOT NULL DEFAULT '{}',
+            response_format TEXT NOT NULL DEFAULT 'summary',
+            author_id TEXT,
             revision INTEGER NOT NULL DEFAULT 1,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
@@ -55,6 +62,11 @@ def create_schema(connection: sqlite3.Connection) -> None:
             instructions TEXT NOT NULL,
             categories TEXT NOT NULL DEFAULT '[]',
             language TEXT NOT NULL,
+            topics TEXT NOT NULL DEFAULT '[]',
+            entities TEXT NOT NULL DEFAULT '[]',
+            term_dictionary TEXT NOT NULL DEFAULT '{}',
+            response_format TEXT NOT NULL DEFAULT 'summary',
+            author_id TEXT,
             created_at TEXT NOT NULL,
             FOREIGN KEY(profile_id) REFERENCES profiles(id)
         );
@@ -79,6 +91,7 @@ def create_schema(connection: sqlite3.Connection) -> None:
             profile_id TEXT,
             model_id TEXT,
             model_revision TEXT,
+            model_config_revision TEXT,
             profile_revision INTEGER,
             processing_config TEXT NOT NULL DEFAULT '{}',
             revision INTEGER NOT NULL DEFAULT 1,
@@ -128,6 +141,13 @@ def create_schema(connection: sqlite3.Connection) -> None:
             mode TEXT NOT NULL DEFAULT 'knowledge',
             profile_id TEXT,
             profile_revision INTEGER,
+            model_id TEXT,
+            model_revision TEXT,
+            model_config_revision TEXT,
+            processing_config TEXT NOT NULL DEFAULT '{}',
+            prompt_revision TEXT NOT NULL DEFAULT 'qwen-question-v1',
+            embedding_index_version TEXT,
+            knowledge_revision INTEGER NOT NULL DEFAULT 0,
             scope_json TEXT NOT NULL DEFAULT '{}',
             revision INTEGER NOT NULL DEFAULT 1,
             source_ids TEXT NOT NULL DEFAULT '[]',
@@ -210,6 +230,21 @@ def create_schema(connection: sqlite3.Connection) -> None:
             revoked_at TEXT,
             FOREIGN KEY(user_id) REFERENCES users(id)
         );
+        CREATE TABLE IF NOT EXISTS media_access_tickets (
+            id TEXT PRIMARY KEY,
+            token_hash TEXT NOT NULL UNIQUE,
+            user_id TEXT NOT NULL,
+            asset_id TEXT,
+            frame_id TEXT,
+            expires_at TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            CHECK ((asset_id IS NOT NULL AND frame_id IS NULL) OR (asset_id IS NULL AND frame_id IS NOT NULL)),
+            FOREIGN KEY(user_id) REFERENCES users(id),
+            FOREIGN KEY(asset_id) REFERENCES assets(id),
+            FOREIGN KEY(frame_id) REFERENCES frames(id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_media_access_tickets_expiry
+            ON media_access_tickets(expires_at);
         CREATE TABLE IF NOT EXISTS knowledge_items (
             id TEXT PRIMARY KEY,
             streamer_id TEXT,
@@ -239,10 +274,19 @@ def create_schema(connection: sqlite3.Connection) -> None:
             created_at TEXT NOT NULL,
             FOREIGN KEY(knowledge_id) REFERENCES knowledge_items(id)
         );
+        CREATE TABLE IF NOT EXISTS knowledge_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            revision INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT OR IGNORE INTO knowledge_state (id, revision) VALUES (1, 0);
         CREATE TABLE IF NOT EXISTS analysis_embeddings (
             analysis_id TEXT PRIMARY KEY,
             vector TEXT NOT NULL,
             text_hash TEXT NOT NULL,
+            index_version TEXT NOT NULL DEFAULT 'legacy',
+            model_id TEXT,
+            model_revision TEXT,
+            dimension INTEGER,
             updated_at TEXT NOT NULL,
             FOREIGN KEY(analysis_id) REFERENCES analyses(id)
         );
@@ -250,6 +294,10 @@ def create_schema(connection: sqlite3.Connection) -> None:
             knowledge_id TEXT PRIMARY KEY,
             vector TEXT NOT NULL,
             text_hash TEXT NOT NULL,
+            index_version TEXT NOT NULL DEFAULT 'legacy',
+            model_id TEXT,
+            model_revision TEXT,
+            dimension INTEGER,
             updated_at TEXT NOT NULL,
             FOREIGN KEY(knowledge_id) REFERENCES knowledge_items(id)
         );
@@ -304,6 +352,10 @@ def create_schema(connection: sqlite3.Connection) -> None:
             start_sec REAL,
             end_sec REAL,
             vector TEXT,
+            index_version TEXT NOT NULL DEFAULT 'legacy',
+            model_id TEXT,
+            model_revision TEXT,
+            dimension INTEGER,
             active INTEGER NOT NULL DEFAULT 1,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,

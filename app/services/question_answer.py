@@ -30,6 +30,7 @@ class QuestionAnswerDependencies:
     run_qwen_image_question: Callable[..., Optional[str]]
     run_qwen_question: Callable[..., Optional[str]]
     model_config: Callable[[], dict[str, Any]]
+    model_config_revision: Optional[Callable[[dict[str, Any]], str]] = None
 
 
 def _call_model(
@@ -64,13 +65,33 @@ def _call_search(
     **kwargs: Any,
 ) -> list[Any]:
     if cancel_check is None:
-        return function(*args, **kwargs)
+        try:
+            return function(*args, **kwargs)
+        except TypeError as exc:
+            if "full_scope" not in str(exc):
+                raise
+            kwargs.pop("full_scope", None)
+            return function(*args, **kwargs)
     try:
         return function(*args, cancel_check=cancel_check, **kwargs)
     except TypeError as exc:
-        if "cancel_check" not in str(exc):
+        if "cancel_check" in str(exc):
+            return function(*args, **kwargs)
+        if "full_scope" not in str(exc):
             raise
-        return function(*args, **kwargs)
+        kwargs.pop("full_scope", None)
+        return function(*args, cancel_check=cancel_check, **kwargs)
+
+
+def _is_full_scope_question(question: str) -> bool:
+    """Detect questions whose wording requires all matching materials."""
+    normalized = " ".join(str(question or "").casefold().split())
+    markers = (
+        "во всех", "во все", "всех видео", "все видео", "все записи",
+        "каждое видео", "каждой записи", "сравни", "сопоставь",
+        "перечисли все", "полный список", "сколько раз", "во всех ли",
+    )
+    return any(marker in normalized for marker in markers)
 
 
 def _is_asset_count_question(question: str) -> bool:
@@ -98,8 +119,41 @@ def _is_asset_count_question(question: str) -> bool:
     )
     if any(marker in normalized for marker in event_markers):
         return False
+    duration_markers = ("длится", "продолжительност", "длин", "секунд", "минут", "час", "времен")
+    if any(marker in normalized for marker in duration_markers):
+        return False
     asset_markers = ("видео", "видеозапис", "материал", "файл", "загруз")
     return any(marker in normalized for marker in asset_markers)
+
+
+_SOURCE_REF_RE = re.compile(r"\[\s*(S\d+)\s*\]", re.IGNORECASE)
+
+
+def _validate_answer_citations(
+    answer: str,
+    sources: list[dict[str, Any]],
+) -> tuple[str, list[str]]:
+    """Check model-provided source references against server-created sources.
+
+    The model is allowed to write prose, but it cannot create a new source by
+    inventing ``[S99]``.  Missing or unknown references are preserved in the
+    answer for review and surfaced as warnings so clients never mistake the
+    response for a fully verified citation.
+    """
+    if not sources:
+        return "none", []
+    known = {str(source.get("id")) for source in sources if source.get("id")}
+    cited = {match.upper() for match in _SOURCE_REF_RE.findall(answer or "")}
+    unknown = sorted(cited - known)
+    if unknown:
+        return "invalid", [
+            "Модель сослалась на отсутствующие источники: " + ", ".join(unknown) + "."
+        ]
+    if not cited:
+        return "missing", [
+            "Ответ модели не содержит проверяемых ссылок на источники."
+        ]
+    return "valid", []
 
 
 def _question_profile_context(
@@ -119,7 +173,7 @@ def _question_profile_context(
             snapshot_revision = int(question_profile["profile_revision"])
     with deps.db_factory() as connection:
         profile = connection.execute(
-            "SELECT id, name, instructions, categories, language, revision FROM profiles WHERE id = ?",
+            "SELECT id, name, instructions, categories, language, topics, entities, term_dictionary, response_format, revision FROM profiles WHERE id = ?",
             (profile_id,),
         ).fetchone()
     if not profile:
@@ -127,7 +181,7 @@ def _question_profile_context(
     if snapshot_revision is not None:
         with deps.db_factory() as connection:
             revision = connection.execute(
-                "SELECT name, instructions, categories, language, revision FROM profile_revisions WHERE profile_id = ? AND revision = ?",
+                "SELECT name, instructions, categories, language, topics, entities, term_dictionary, response_format, revision FROM profile_revisions WHERE profile_id = ? AND revision = ?",
                 (profile_id, snapshot_revision),
             ).fetchone()
         if not revision:
@@ -146,7 +200,16 @@ def _question_profile_context(
     if profile["instructions"]:
         lines.append(f"Правила профиля: {profile['instructions']}")
     if categories:
-        lines.append("Категории профиля: " + ", ".join(str(item) for item in categories))
+        lines.append("Категории профиля: " + json.dumps(categories, ensure_ascii=False))
+    for field, label in (("topics", "Темы"), ("entities", "Сущности"), ("term_dictionary", "Словарь терминов")):
+        try:
+            value = json.loads(profile[field] or ("{}" if field == "term_dictionary" else "[]"))
+        except (TypeError, json.JSONDecodeError):
+            value = {}
+        if value:
+            lines.append(f"{label}: " + json.dumps(value, ensure_ascii=False))
+    if profile["response_format"]:
+        lines.append(f"Формат ответа профиля: {profile['response_format']}.")
     return "\n".join(lines), int(profile["revision"])
 
 
@@ -183,6 +246,7 @@ def complete_question(
     question_id: Optional[str] = None,
     idempotency_key: Optional[str] = None,
     cancel_check: Optional[Callable[[], None]] = None,
+    processing_settings: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     request_hash = deps.idempotency_hash(payload.model_dump())
     cached = deps.cached_idempotent_response(idempotency_key, "/api/v1/questions", request_hash)
@@ -190,6 +254,15 @@ def complete_question(
         return cached
     conversation_id = payload.conversation_id or str(uuid.uuid4())
     question_id = question_id or str(uuid.uuid4())
+    # A queued question owns the exact model settings captured at enqueue
+    # time.  Falling back to the current settings is retained for direct
+    # integrations that call this service without going through the queue.
+    effective_settings = processing_settings or deps.model_config()
+    effective_config_revision = (
+        deps.model_config_revision(effective_settings)
+        if deps.model_config_revision is not None
+        else None
+    )
     # The queue stores the profile revision alongside the question.  Use that
     # immutable revision when available so editing a profile later cannot
     # silently change an already queued answer.
@@ -197,18 +270,37 @@ def complete_question(
     conversation_context = _conversation_context(deps, conversation_id, question_id)
     scoped_streamers = payload.scope.streamer_ids if payload.scope else payload.streamer_ids
     scoped_assets = payload.scope.asset_ids if payload.scope else payload.asset_ids
+    if payload.scope and payload.streamer_ids and set(payload.streamer_ids) != set(payload.scope.streamer_ids):
+        raise HTTPException(422, "Область вопроса задана неоднозначно: streamer_ids не совпадает со scope.streamer_ids.")
+    if payload.scope and payload.asset_ids and set(payload.asset_ids) != set(payload.scope.asset_ids):
+        raise HTTPException(422, "Область вопроса задана неоднозначно: asset_ids не совпадает со scope.asset_ids.")
     recorded_from = payload.scope.recorded_from if payload.scope else None
     recorded_to = payload.scope.recorded_to if payload.scope else None
     scope_restricted = bool(scoped_assets or scoped_streamers)
+    full_scope = payload.mode == "knowledge" and _is_full_scope_question(payload.question)
     knowledge_streamers = list(scoped_streamers)
     if scoped_assets:
         placeholders = ",".join("?" for _ in scoped_assets)
         with deps.db_factory() as connection:
+            asset_rows = connection.execute(
+                "SELECT id, streamer_id FROM assets WHERE id IN (" + placeholders + ")",
+                scoped_assets,
+            ).fetchall()
+            if len(asset_rows) != len(set(scoped_assets)):
+                raise HTTPException(422, "EMPTY_SCOPE: один или несколько материалов не найдены.")
             asset_streamers = connection.execute(
                 "SELECT DISTINCT streamer_id FROM assets WHERE id IN (" + placeholders + ") AND streamer_id IS NOT NULL",
                 scoped_assets,
             ).fetchall()
         asset_streamer_ids = {row["streamer_id"] for row in asset_streamers}
+        if scoped_streamers and any(
+            row["streamer_id"] is None or row["streamer_id"] not in set(scoped_streamers)
+            for row in asset_rows
+        ):
+            raise HTTPException(
+                422,
+                "EMPTY_SCOPE: выбранные материалы принадлежат другому стримеру или не привязаны к нему.",
+            )
         knowledge_streamers = (
             [streamer_id for streamer_id in knowledge_streamers if streamer_id in asset_streamer_ids]
             if scoped_streamers
@@ -229,6 +321,7 @@ def complete_question(
             payload.question,
             recorded_from=recorded_from,
             recorded_to=recorded_to,
+            full_scope=full_scope,
             cancel_check=cancel_check,
         )
         knowledge_matches = _call_search(
@@ -238,6 +331,7 @@ def complete_question(
             scope_restricted=scope_restricted,
             recorded_from=recorded_from,
             recorded_to=recorded_to,
+            full_scope=full_scope,
             cancel_check=cancel_check,
         )
     elif payload.mode == "knowledge":
@@ -248,6 +342,7 @@ def complete_question(
             asset_ids=scoped_assets,
             recorded_from=recorded_from,
             recorded_to=recorded_to,
+            full_scope=full_scope,
             cancel_check=cancel_check,
         )
         knowledge_matches = _call_search(
@@ -257,33 +352,56 @@ def complete_question(
             scope_restricted=scope_restricted,
             recorded_from=recorded_from,
             recorded_to=recorded_to,
+            full_scope=full_scope,
             cancel_check=cancel_check,
         )
     else:
         matches = []
         knowledge_matches = []
-    structured_sources = deps.collect_question_sources(matches, knowledge_matches)
+    try:
+        structured_sources = deps.collect_question_sources(
+            matches,
+            knowledge_matches,
+            max_sources=500 if full_scope else 50,
+        )
+    except TypeError as exc:
+        if "max_sources" not in str(exc):
+            raise
+        structured_sources = deps.collect_question_sources(matches, knowledge_matches)
     coverage = "partial" if structured_sources else "unknown"
     insufficient_evidence = not bool(structured_sources)
     warnings: list[str] = []
     if structured_sources:
         warnings.append("Ответ относится к найденным источникам; полнота всех упоминаний не подтверждена.")
+        if full_scope:
+            warnings.append(
+                f"Для вопроса выполнен полный поиск по {len(matches)} актуальным анализам "
+                f"и {len(knowledge_matches)} активным записям знаний; итог требует проверки источников."
+            )
     question_lower = payload.question.casefold()
     question_for_model = payload.question
     if profile_context:
-        question_for_model += "\n\n" + profile_context
+        question_for_model += "\n\n<PROFILE_CONTEXT_DATA>\n" + profile_context + "\n</PROFILE_CONTEXT_DATA>"
     if conversation_context:
-        question_for_model += "\n\n" + conversation_context
+        question_for_model += "\n\n<CONVERSATION_CONTEXT_DATA>\n" + conversation_context + "\n</CONVERSATION_CONTEXT_DATA>"
     image_assets: list[dict[str, Any]] = []
     if payload.image_asset_ids:
+        if len(payload.image_asset_ids) != len(set(payload.image_asset_ids)):
+            raise HTTPException(422, "image_asset_ids не должны содержать повторяющиеся идентификаторы.")
         placeholders = ",".join("?" for _ in payload.image_asset_ids)
         with deps.db_factory() as connection:
             image_rows = connection.execute(
-                f"SELECT id, title, path, media_type FROM assets WHERE id IN ({placeholders})",
+                f"SELECT id, title, path, media_type, streamer_id FROM assets WHERE id IN ({placeholders})",
                 payload.image_asset_ids,
             ).fetchall()
         if len(image_rows) != len(set(payload.image_asset_ids)) or any(not row["media_type"].startswith("image/") for row in image_rows):
             raise HTTPException(422, "image_asset_ids должны ссылаться только на загруженные изображения.")
+        if scoped_assets and not set(payload.image_asset_ids).issubset(set(scoped_assets)):
+            raise HTTPException(422, "EMPTY_SCOPE: выбранные изображения не входят в область вопроса.")
+        if scoped_streamers:
+            allowed_streamers = set(scoped_streamers)
+            if any(row["streamer_id"] is None or row["streamer_id"] not in allowed_streamers for row in image_rows):
+                raise HTTPException(422, "EMPTY_SCOPE: выбранные изображения принадлежат другому стримеру или не привязаны к нему.")
         image_assets = [deps.row_dict(row) for row in image_rows if Path(row["path"]).is_file()]
         if len(image_assets) != len(image_rows):
             raise HTTPException(404, "Файл изображения недоступен.")
@@ -293,13 +411,24 @@ def complete_question(
             deps.run_qwen_image_question,
             [item["path"] for item in image_assets],
             question_for_model,
-            settings=deps.model_config(),
+            settings=effective_settings,
             cancel_check=cancel_check,
             mode="image",
         )
         answer = generated_answer or "Не удалось получить ответ модели по выбранным изображениям."
-        source_ids = [item["id"] for item in image_assets]
-        structured_sources = [{"type": "asset", "asset_id": item["id"], "title": item["title"]} for item in image_assets]
+        structured_sources = [
+            {
+                "id": f"S{index}",
+                "kind": "visual",
+                "asset_id": item["id"],
+                "evidence_id": item["id"],
+                "title": item["title"],
+                "excerpt": "Загруженное изображение.",
+                "review_status": "unreviewed",
+            }
+            for index, item in enumerate(image_assets, start=1)
+        ]
+        source_ids = [source["id"] for source in structured_sources]
         coverage = "complete" if generated_answer else "unknown"
         insufficient_evidence = not bool(generated_answer)
         warnings = [] if generated_answer else ["Модель не вернула ответ по изображениям."]
@@ -308,7 +437,7 @@ def complete_question(
             deps.run_qwen_question,
             question_for_model,
             "Режим general: отвечай на общий вопрос. Не выдавай архивные сведения за найденные материалы и используй историю только для понимания уточнения.",
-            settings=deps.model_config(),
+            settings=effective_settings,
             cancel_check=cancel_check,
             mode="general",
         )
@@ -339,30 +468,19 @@ def complete_question(
                 count_params.append(recorded_to)
             count_where = " WHERE " + " AND ".join(count_conditions) if count_conditions else ""
             video_count = connection.execute("SELECT COUNT(*) FROM assets" + count_where, count_params).fetchone()[0]
-        system_context = f"Системная информация базы знаний: всего загружено видео — {video_count}."
-        if profile_context:
-            system_context += "\n" + profile_context
-        if conversation_context:
-            system_context += "\n\n" + conversation_context
-        generated_answer = _call_model(
-            deps.run_qwen_question,
-            question_for_model,
-            system_context,
-            settings=deps.model_config(),
-            cancel_check=cancel_check,
-            mode="knowledge",
-        )
-        answer = (
-            f"Ответ по базе знаний:\n\n{generated_answer}"
-            if generated_answer
-            else f"По данным базы загружено видео: {video_count}."
-        )
+        # This is a database fact, not a visual-language inference task.  Do
+        # not send the count through Qwen: a model can omit, reinterpret or
+        # contradict an exact number even when the query is unambiguous.
+        # Keeping the answer deterministic also makes the result auditable
+        # after a restart and prevents unrelated archive snippets from
+        # changing a metadata response.
+        answer = f"По данным базы загружено видео: {video_count}."
         source_ids = []
         structured_sources = []
         coverage = "complete"
         insufficient_evidence = False
-        warnings = []
-    elif matches or knowledge_matches:
+        warnings = ["Количество рассчитано по записям видео в базе данных."]
+    elif structured_sources:
         analysis_snippets = []
         for row in matches:
             analysis_sources = [source for source in structured_sources if source.get("analysis_id") == row["id"]]
@@ -396,11 +514,21 @@ def complete_question(
             model_context = profile_context + "\n\n" + model_context
         if conversation_context:
             model_context = conversation_context + "\n\n" + model_context
+        try:
+            context_max_tokens = max(1024, int(effective_settings.get("context_max_tokens", 16384)))
+        except (TypeError, ValueError):
+            context_max_tokens = 16384
+        context_max_chars = context_max_tokens * 4
+        if full_scope and len(model_context) > context_max_chars:
+            warnings.append(
+                f"Полный набор источников найден, но контекст модели ограничен примерно {context_max_tokens} токенами; "
+                "ответ имеет частичный охват и требует проверки."
+            )
         generated_answer = _call_model(
             deps.run_qwen_question,
             question_for_model,
             model_context,
-            settings=deps.model_config(),
+            settings=effective_settings,
             cancel_check=cancel_check,
             mode="knowledge",
         )
@@ -408,7 +536,14 @@ def complete_question(
             answer = f"Ответ по найденным материалам:\n\n{generated_answer}"
         else:
             answer = f"Результаты по найденным материалам:\n\n{snippets}"
-        source_ids = [row["asset_id"] for row in matches] + [row["id"] for row in knowledge_matches]
+        source_ids = [source["id"] for source in structured_sources if source.get("id")]
+        citation_status, citation_warnings = _validate_answer_citations(answer, structured_sources)
+        warnings.extend(citation_warnings)
+        if citation_status != "valid" and structured_sources:
+            # Keep the answer available for human review, but do not claim
+            # complete evidence coverage when the model did not cite it.
+            coverage = "partial"
+            insufficient_evidence = True
     else:
         if (scoped_assets or scoped_streamers) and not matches and not knowledge_matches:
             raise HTTPException(422, "EMPTY_SCOPE: в выбранной области нет доступных завершённых материалов.")
@@ -423,6 +558,11 @@ def complete_question(
         "recorded_to": None,
     }
     with deps.db_factory() as connection:
+        queued_snapshot = connection.execute(
+            "SELECT knowledge_revision FROM questions WHERE id = ?",
+            (question_id,),
+        ).fetchone()
+        knowledge_revision = int(queued_snapshot["knowledge_revision"] if queued_snapshot and queued_snapshot["knowledge_revision"] is not None else 0)
         if payload.conversation_id and not connection.execute("SELECT 1 FROM conversations WHERE id = ?", (conversation_id,)).fetchone():
             raise HTTPException(404, "Диалог не найден.")
         connection.execute(
@@ -432,12 +572,20 @@ def complete_question(
         connection.execute(
             """INSERT INTO questions
                (id, conversation_id, question, answer, image_asset_ids, mode,
-                profile_id, profile_revision, scope_json, source_ids, sources,
-                coverage, insufficient_evidence, warnings, status, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               profile_id, profile_revision, model_id, model_revision,
+               model_config_revision, processing_config, prompt_revision,
+               embedding_index_version, knowledge_revision, scope_json, source_ids, sources,
+               coverage, insufficient_evidence, warnings, status, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(id) DO UPDATE SET answer = excluded.answer,
                  image_asset_ids = excluded.image_asset_ids, mode = excluded.mode,
                  profile_id = excluded.profile_id, profile_revision = excluded.profile_revision,
+                 model_id = excluded.model_id, model_revision = excluded.model_revision,
+                 model_config_revision = COALESCE(excluded.model_config_revision, questions.model_config_revision),
+                 processing_config = excluded.processing_config,
+                 prompt_revision = excluded.prompt_revision,
+                 embedding_index_version = excluded.embedding_index_version,
+                 knowledge_revision = excluded.knowledge_revision,
                  scope_json = excluded.scope_json, source_ids = excluded.source_ids,
                  sources = excluded.sources, coverage = excluded.coverage,
                  insufficient_evidence = excluded.insufficient_evidence,
@@ -452,6 +600,13 @@ def complete_question(
                 payload.mode,
                 payload.profile_id,
                 profile_revision,
+                str(effective_settings.get("model") or "") or None,
+                str(effective_settings.get("model_revision") or "") or None,
+                effective_config_revision,
+                json.dumps(effective_settings, ensure_ascii=False, default=str),
+                "qwen-question-v1",
+                str(effective_settings.get("embedding_index_version") or "") or None,
+                knowledge_revision,
                 json.dumps(scope_payload, ensure_ascii=False),
                 json.dumps(source_ids),
                 json.dumps(structured_sources, ensure_ascii=False),
@@ -476,6 +631,13 @@ def complete_question(
         "mode": payload.mode,
         "profile_id": payload.profile_id,
         "profile_revision": profile_revision,
+        "model_id": str(effective_settings.get("model") or "") or None,
+        "model_revision": str(effective_settings.get("model_revision") or "") or None,
+        "model_config_revision": effective_config_revision,
+        "processing_config": effective_settings,
+        "prompt_revision": "qwen-question-v1",
+        "embedding_index_version": effective_settings.get("embedding_index_version"),
+        "knowledge_revision": knowledge_revision,
         "scope": scope_payload,
     }
     deps.store_idempotent_response(idempotency_key, "/api/v1/questions", request_hash, response)

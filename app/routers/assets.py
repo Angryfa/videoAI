@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+import errno
 import mimetypes
+import secrets
 import shutil
 import sqlite3
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 from fastapi import APIRouter, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
+
+from app.schemas import MediaTicketCreate, UUIDString
 
 
 @dataclass(frozen=True)
@@ -33,12 +38,23 @@ class AssetsRouterDependencies:
     upload_dir: Path
     max_video_bytes: int
     max_image_bytes: int
+    min_free_bytes: int
     video_types: set[str]
     image_types: set[str]
+    current_user: Callable[[Optional[str]], dict[str, Any]]
 
 
 def build_assets_router(deps: AssetsRouterDependencies) -> APIRouter:
     router = APIRouter()
+
+    def normalize_optional_uuid(value: Optional[str], field_name: str) -> Optional[str]:
+        """Validate multipart foreign keys before touching storage or SQLite."""
+        if value is None or not value.strip():
+            return None
+        try:
+            return str(uuid.UUID(value.strip()))
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise HTTPException(422, f"{field_name} должен быть корректным UUID.") from exc
 
     @router.post("/api/v1/assets", status_code=201, tags=["Материалы"], summary="Загрузить видео или изображение")
     async def upload_asset(
@@ -51,6 +67,8 @@ def build_assets_router(deps: AssetsRouterDependencies) -> APIRouter:
         idempotency_key: str = Header(..., alias="Idempotency-Key"),
     ) -> dict[str, Any]:
         idempotency_key = deps.require_idempotency_key(idempotency_key)
+        streamer_id = normalize_optional_uuid(streamer_id, "streamer_id")
+        profile_id = normalize_optional_uuid(profile_id, "profile_id")
         content_type = file.content_type or mimetypes.guess_type(file.filename or "")[0] or ""
         if content_type not in deps.video_types | deps.image_types:
             raise HTTPException(415, "Поддерживаются MP4, JPEG и PNG.")
@@ -61,14 +79,23 @@ def build_assets_router(deps: AssetsRouterDependencies) -> APIRouter:
         destination = deps.upload_dir / f"{asset_id}_{deps.safe_name(file.filename or 'upload')}"
         digest = hashlib.sha256()
         size = 0
-        with destination.open("wb") as output:
-            while chunk := await file.read(1024 * 1024):
-                size += len(chunk)
-                if size > limit:
-                    destination.unlink(missing_ok=True)
-                    raise HTTPException(413, "Файл превышает допустимый размер.")
-                digest.update(chunk)
-                output.write(chunk)
+        try:
+            free_bytes = shutil.disk_usage(deps.upload_dir).free
+            if free_bytes < deps.min_free_bytes:
+                raise HTTPException(507, "Недостаточно свободного места для загрузки файла.")
+            with destination.open("wb") as output:
+                while chunk := await file.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > limit:
+                        destination.unlink(missing_ok=True)
+                        raise HTTPException(413, "Файл превышает допустимый размер.")
+                    digest.update(chunk)
+                    output.write(chunk)
+        except OSError as exc:
+            destination.unlink(missing_ok=True)
+            if exc.errno == errno.ENOSPC:
+                raise HTTPException(507, "Недостаточно свободного места для загрузки файла.") from exc
+            raise HTTPException(500, "Не удалось сохранить загруженный файл.") from exc
         request_hash = deps.idempotency_hash({
             "filename": file.filename or "upload",
             "title": title or "",
@@ -101,8 +128,12 @@ def build_assets_router(deps: AssetsRouterDependencies) -> APIRouter:
             with deps.db_factory() as connection:
                 if streamer_id and not connection.execute("SELECT 1 FROM streamers WHERE id = ?", (streamer_id,)).fetchone():
                     raise HTTPException(404, "Стример не найден.")
-                if profile_id and not connection.execute("SELECT 1 FROM profiles WHERE id = ?", (profile_id,)).fetchone():
-                    raise HTTPException(404, "Профиль анализа не найден.")
+                if profile_id:
+                    profile = connection.execute("SELECT streamer_id FROM profiles WHERE id = ?", (profile_id,)).fetchone()
+                    if not profile:
+                        raise HTTPException(404, "Профиль анализа не найден.")
+                    if profile["streamer_id"] and profile["streamer_id"] != streamer_id:
+                        raise HTTPException(422, "Профиль анализа принадлежит другому стримеру.")
                 connection.execute(
                     """INSERT INTO assets
                        (id, streamer_id, title, source_url, recorded_at, filename, media_type, size_bytes,
@@ -135,6 +166,7 @@ def build_assets_router(deps: AssetsRouterDependencies) -> APIRouter:
     ) -> dict[str, Any]:
         if not 1 <= limit <= 100:
             raise HTTPException(422, "Параметр limit должен быть от 1 до 100.")
+        streamer_id = normalize_optional_uuid(streamer_id, "streamer_id")
         conditions: list[str] = []
         params: list[Any] = []
         if streamer_id:
@@ -172,7 +204,7 @@ def build_assets_router(deps: AssetsRouterDependencies) -> APIRouter:
         return {"items": result, "next_cursor": next_cursor}
 
     @router.get("/api/v1/assets/{asset_id}", tags=["Материалы"], summary="Получить данные материала")
-    def get_asset(asset_id: str) -> dict[str, Any]:
+    def get_asset(asset_id: UUIDString) -> dict[str, Any]:
         with deps.db_factory() as connection:
             row = connection.execute(
                 """SELECT id, streamer_id, title, source_url, recorded_at, filename, media_type,
@@ -186,6 +218,85 @@ def build_assets_router(deps: AssetsRouterDependencies) -> APIRouter:
         item = deps.row_dict(row)
         item["technical_warnings"] = json.loads(item["technical_warnings"] or "[]")
         return item
+
+    @router.post(
+        "/api/v1/media/tickets",
+        status_code=201,
+        tags=["Материалы"],
+        summary="Выдать временную ссылку для просмотра медиа",
+        description=(
+            "Создаёт короткоживущий URL для одного видео или кадра. "
+            "Нативный браузерный плеер сможет отправлять Range-запросы по этой ссылке, "
+            "не получая Bearer-токен."
+        ),
+    )
+    def create_media_ticket(
+        payload: MediaTicketCreate,
+        authorization: Optional[str] = Header(None),
+    ) -> dict[str, Any]:
+        user = deps.current_user(authorization)
+        if bool(payload.asset_id) == bool(payload.frame_id):
+            raise HTTPException(422, "Нужно указать ровно один из asset_id или frame_id.")
+        raw_ticket = secrets.token_urlsafe(32)
+        token_hash = hashlib.sha256(raw_ticket.encode("utf-8")).hexdigest()
+        created_at = datetime.now(timezone.utc)
+        expires_at = created_at + timedelta(seconds=int(payload.ttl_seconds))
+        with deps.db_factory() as connection:
+            connection.execute(
+                "DELETE FROM media_access_tickets WHERE expires_at <= ?",
+                (created_at.isoformat(),),
+            )
+            if payload.asset_id:
+                resource = connection.execute(
+                    "SELECT id, filename, media_type, path FROM assets WHERE id = ?",
+                    (payload.asset_id,),
+                ).fetchone()
+                if not resource:
+                    raise HTTPException(404, "Материал не найден.")
+                resource_id = str(resource["id"])
+                asset_id, frame_id = resource_id, None
+                ticket_media_type = str(resource["media_type"] or "application/octet-stream")
+                ticket_filename = str(resource["filename"] or "media")
+            else:
+                resource = connection.execute(
+                    """SELECT frames.id, frames.path, assets.filename, assets.media_type
+                       FROM frames JOIN analyses ON analyses.id = frames.analysis_id
+                       JOIN assets ON assets.id = analyses.asset_id
+                       WHERE frames.id = ?""",
+                    (payload.frame_id,),
+                ).fetchone()
+                if not resource:
+                    raise HTTPException(404, "Кадр анализа не найден.")
+                asset_id, frame_id = None, str(resource["id"])
+                # A frame is a derived JPEG resource, not the source video's
+                # media.  Keep ticket metadata aligned with the bytes served
+                # by ``/media/tickets/{ticket}/content``.
+                ticket_media_type = "image/jpeg"
+                ticket_filename = "frame.jpg"
+            if not resource["path"] or not Path(str(resource["path"])).is_file():
+                raise HTTPException(404, "Файл медиа недоступен.")
+            ticket_id = str(uuid.uuid4())
+            connection.execute(
+                """INSERT INTO media_access_tickets
+                   (id, token_hash, user_id, asset_id, frame_id, expires_at, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    ticket_id,
+                    token_hash,
+                    user["id"],
+                    asset_id,
+                    frame_id,
+                    expires_at.isoformat(),
+                    created_at.isoformat(),
+                ),
+            )
+        return {
+            "ticket_id": ticket_id,
+            "url": f"/api/v1/media/tickets/{raw_ticket}/content",
+            "media_type": ticket_media_type,
+            "filename": ticket_filename,
+            "expires_at": expires_at.isoformat(),
+        }
 
     def ranged_file_response(path: Path, media_type: str, request: Request, filename: Optional[str] = None) -> Response:
         """Serve a file with the byte-range semantics required by video players."""
@@ -232,8 +343,45 @@ def build_assets_router(deps: AssetsRouterDependencies) -> APIRouter:
             headers["Content-Disposition"] = f'inline; filename="{deps.safe_name(filename)}"'
         return StreamingResponse(content(), status_code=206, media_type=media_type, headers=headers)
 
+    @router.get(
+        "/api/v1/media/tickets/{ticket}/content",
+        tags=["Материалы"],
+        summary="Открыть медиа по временной ссылке",
+        description="Публичная только для короткого срока ссылка, выданная авторизованному пользователю; поддерживает Range.",
+    )
+    def media_ticket_content(ticket: str, request: Request) -> Response:
+        token_hash = hashlib.sha256(ticket.encode("utf-8")).hexdigest()
+        now_value = datetime.now(timezone.utc).isoformat()
+        with deps.db_factory() as connection:
+            row = connection.execute(
+                """SELECT media_access_tickets.asset_id, media_access_tickets.frame_id,
+                          media_access_tickets.expires_at,
+                          assets.path AS asset_path, assets.filename AS asset_filename,
+                          assets.media_type AS asset_media_type,
+                          frames.path AS frame_path
+                   FROM media_access_tickets
+                   LEFT JOIN assets ON assets.id = media_access_tickets.asset_id
+                   LEFT JOIN frames ON frames.id = media_access_tickets.frame_id
+                   WHERE media_access_tickets.token_hash = ?""",
+                (token_hash,),
+            ).fetchone()
+        if not row or str(row["expires_at"]) <= now_value:
+            raise HTTPException(404, "Временная ссылка недействительна или истекла.")
+        if row["frame_id"]:
+            path = Path(str(row["frame_path"])) if row["frame_path"] else None
+            media_type, filename = "image/jpeg", "frame.jpg"
+        else:
+            path = Path(str(row["asset_path"])) if row["asset_path"] else None
+            media_type, filename = row["asset_media_type"], row["asset_filename"]
+        if not path or not path.is_file():
+            raise HTTPException(404, "Файл медиа недоступен.")
+        response = ranged_file_response(path, media_type, request, filename)
+        response.headers["Cache-Control"] = "private, no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        return response
+
     @router.get("/api/v1/assets/{asset_id}/content", tags=["Материалы"], summary="Открыть исходный материал")
-    def asset_content(asset_id: str, request: Request) -> Response:
+    def asset_content(asset_id: UUIDString, request: Request) -> Response:
         with deps.db_factory() as connection:
             row = connection.execute("SELECT path, filename, media_type FROM assets WHERE id = ?", (asset_id,)).fetchone()
         if not row or not Path(row["path"]).is_file():
@@ -241,7 +389,7 @@ def build_assets_router(deps: AssetsRouterDependencies) -> APIRouter:
         return ranged_file_response(Path(row["path"]), row["media_type"], request, row["filename"])
 
     @router.delete("/api/v1/assets/{asset_id}", status_code=204, tags=["Материалы"], summary="Удалить материал и его результаты")
-    def delete_asset(asset_id: str) -> Response:
+    def delete_asset(asset_id: UUIDString) -> Response:
         with deps.db_factory() as connection:
             asset = connection.execute("SELECT path FROM assets WHERE id = ?", (asset_id,)).fetchone()
             if not asset:

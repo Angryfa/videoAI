@@ -36,6 +36,17 @@ def ensure_configured_admin(deps: LifecycleDependencies) -> None:
     configured_password = os.environ.get("ADMIN_PASSWORD", settings.get("admin_password"))
     username = str(configured_username).strip() if configured_username is not None else ""
     password = str(configured_password) if configured_password is not None else ""
+    if password.strip().casefold() in {
+        "change-me-before-start",
+        "change_me_before_start",
+        "changeme",
+        "change-me",
+        "qwerty",
+        "password",
+        "12345678",
+        "admin",
+    }:
+        password = ""
     timestamp = deps.now_factory()
     with deps.db_factory() as connection:
         deps.upgrade_schema(connection, save_result_revision=deps.save_result_revision)
@@ -71,21 +82,15 @@ def ensure_configured_admin(deps: LifecycleDependencies) -> None:
 
 
 def startup(deps: LifecycleDependencies) -> None:
-    """Initialize storage, recover interrupted work and start one worker."""
+    """Initialize storage and start the single worker.
+
+    Recovery is intentionally performed by the worker after it acquires its
+    database lease.  Doing it here would let two API processes recover the
+    same running jobs before either process had established ownership.
+    """
     deps.upload_dir.mkdir(parents=True, exist_ok=True)
     deps.init_db()
     ensure_configured_admin(deps)
-    with deps.db_factory() as connection:
-        interrupted = deps.recover_interrupted_jobs(
-            connection,
-            now_factory=deps.now_factory,
-            id_factory=deps.id_factory,
-        )
-    if interrupted:
-        ids = ", ".join(interrupted)
-        print(f"[worker] В очередь возвращены задания после перезапуска: {ids}", flush=True)
-    else:
-        print("[worker] Незавершённых заданий для восстановления нет.", flush=True)
     # One worker is intentional: the MacBook has 16 GB unified memory and
     # must not load multiple multimodal models concurrently.
     threading.Thread(target=deps.worker_entry, name="analysis-worker", daemon=True).start()

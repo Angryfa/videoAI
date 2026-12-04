@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import mimetypes
 import sqlite3
 import uuid
@@ -13,7 +14,8 @@ from typing import Any, Callable, Optional
 from fastapi import APIRouter, Header, HTTPException, Query
 from fastapi.responses import FileResponse
 
-from app.schemas import AnalysisCreate
+from app.schemas import AnalysisCreate, UUIDString
+from app.services.media import effective_segment_seconds
 
 
 @dataclass(frozen=True)
@@ -33,6 +35,7 @@ class AnalysisRouterDependencies:
     model_config_revision: Callable[[dict[str, Any]], str]
     reindex_analysis: Callable[[str], None]
     upload_dir: Path
+    model_config_fingerprint: Optional[Callable[[dict[str, Any]], str]] = None
 
 
 def build_analysis_router(deps: AnalysisRouterDependencies) -> APIRouter:
@@ -53,26 +56,41 @@ def build_analysis_router(deps: AnalysisRouterDependencies) -> APIRouter:
             settings = deps.model_config()
             profile_revision = None
             with deps.db_factory() as connection:
-                asset = connection.execute("SELECT id FROM assets WHERE id = ?", (payload.asset_id,)).fetchone()
+                asset = connection.execute(
+                    "SELECT id, streamer_id, media_type, duration_sec FROM assets WHERE id = ?",
+                    (payload.asset_id,),
+                ).fetchone()
                 if not asset:
                     raise HTTPException(404, "Материал не найден.")
-                if payload.profile_id and not connection.execute("SELECT 1 FROM profiles WHERE id = ?", (payload.profile_id,)).fetchone():
-                    raise HTTPException(404, "Профиль анализа не найден.")
                 if payload.profile_id:
-                    profile_revision = connection.execute("SELECT revision FROM profiles WHERE id = ?", (payload.profile_id,)).fetchone()[0]
+                    profile = connection.execute("SELECT streamer_id, revision FROM profiles WHERE id = ?", (payload.profile_id,)).fetchone()
+                    if not profile:
+                        raise HTTPException(404, "Профиль анализа не найден.")
+                    if profile["streamer_id"] and profile["streamer_id"] != asset["streamer_id"]:
+                        raise HTTPException(422, "Профиль анализа принадлежит другому стримеру.")
+                    profile_revision = profile["revision"]
+                segment_seconds = effective_segment_seconds(settings)
+                segment_count = (
+                    max(1, int(math.ceil(float(asset["duration_sec"] or 0) / segment_seconds)))
+                    if str(asset["media_type"] or "").startswith("video/")
+                    else 1
+                )
+                total_units = 6 + segment_count
                 connection.execute(
                     """INSERT INTO analyses
-                       (id, asset_id, profile_id, model_id, model_revision, profile_revision,
+                       (id, asset_id, profile_id, model_id, model_revision, model_config_revision, profile_revision,
                         processing_config, status, transcript, summary, warnings, created_at, updated_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', '', '', '[]', ?, ?)""",
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', '', '', '[]', ?, ?)""",
                     (analysis_id, payload.asset_id, payload.profile_id, settings.get("model"),
-                     deps.model_config_revision(settings), profile_revision,
+                     str(settings.get("model_revision") or deps.model_config_revision(settings)),
+                     deps.model_config_fingerprint(settings) if deps.model_config_fingerprint else None,
+                     profile_revision,
                      json.dumps(settings, ensure_ascii=False, sort_keys=True), timestamp, timestamp),
                 )
                 connection.execute(
                     """INSERT INTO jobs (id, type, analysis_id, dedupe_key, status, stage, progress, attempt, created_at, updated_at)
                        VALUES (?, 'analysis', ?, ?, 'queued', 'queued', ?, 1, ?, ?)""",
-                    (job_id, analysis_id, f"analysis:{analysis_id}", json.dumps({"processed_units": 0, "total_units": 4}), timestamp, timestamp),
+                    (job_id, analysis_id, f"analysis:{analysis_id}", json.dumps({"processed_units": 0, "total_units": total_units}), timestamp, timestamp),
                 )
             response = {
                 "analysis_id": analysis_id,
@@ -81,7 +99,8 @@ def build_analysis_router(deps: AnalysisRouterDependencies) -> APIRouter:
                 "profile_id": payload.profile_id,
                 "profile_revision": profile_revision,
                 "model_id": settings.get("model"),
-                "model_revision": deps.model_config_revision(settings),
+                "model_revision": str(settings.get("model_revision") or deps.model_config_revision(settings)),
+                "model_config_revision": deps.model_config_fingerprint(settings) if deps.model_config_fingerprint else None,
                 "processing_config": settings,
             }
             deps.store_idempotent_response(idempotency_key, "/api/v1/analyses", request_hash, response)
@@ -131,7 +150,7 @@ def build_analysis_router(deps: AnalysisRouterDependencies) -> APIRouter:
         return {"items": items, "next_cursor": next_cursor}
 
     @router.get("/api/v1/jobs/{job_id}", tags=["Анализ"], summary="Получить состояние задания")
-    def get_job(job_id: str) -> dict[str, Any]:
+    def get_job(job_id: UUIDString) -> dict[str, Any]:
         with deps.db_factory() as connection:
             row = connection.execute(
                 """SELECT jobs.*, assets.title, assets.filename, analyses.asset_id,
@@ -147,7 +166,7 @@ def build_analysis_router(deps: AnalysisRouterDependencies) -> APIRouter:
         return job_payload(row)
 
     @router.post("/api/v1/jobs/{job_id}/cancel", status_code=202, tags=["Анализ"], summary="Отменить задание")
-    def cancel_job(job_id: str) -> dict[str, Any]:
+    def cancel_job(job_id: UUIDString) -> dict[str, Any]:
         timestamp = deps.now_factory()
         with deps.db_factory() as connection:
             row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
@@ -166,7 +185,7 @@ def build_analysis_router(deps: AnalysisRouterDependencies) -> APIRouter:
         return {"job_id": job_id, "status": "cancelled", "cancel_requested": False}
 
     @router.post("/api/v1/jobs/{job_id}/retry", status_code=202, tags=["Анализ"], summary="Повторить ошибочное задание")
-    def retry_job(job_id: str) -> dict[str, Any]:
+    def retry_job(job_id: UUIDString) -> dict[str, Any]:
         timestamp = deps.now_factory()
         with deps.db_factory() as connection:
             row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
@@ -183,6 +202,16 @@ def build_analysis_router(deps: AnalysisRouterDependencies) -> APIRouter:
                     raise HTTPException(409, "Подтверждённый результат нельзя перезаписывать повторной обработкой.")
             elif row["question_id"]:
                 resource_key = f"question:{row['question_id']}"
+            elif row["type"] == "index_update":
+                try:
+                    index_payload = json.loads(row["payload_json"] or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    index_payload = {}
+                target_type = str(index_payload.get("target_type") or "")
+                target_id = str(index_payload.get("target_id") or "")
+                resource_key = row["dedupe_key"] or (
+                    f"index:{target_type}:{target_id}" if target_type and target_id else None
+                )
             else:
                 resource_key = None
             if resource_key:
@@ -209,9 +238,22 @@ def build_analysis_router(deps: AnalysisRouterDependencies) -> APIRouter:
             row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
             if not row or row["status"] not in {"failed", "cancelled"}:
                 raise HTTPException(409, "Это задание уже повторно поставлено в очередь.")
-            resource_key = f"analysis:{row['analysis_id']}" if row["analysis_id"] else (
-                f"question:{row['question_id']}" if row["question_id"] else None
-            )
+            if row["analysis_id"]:
+                resource_key = f"analysis:{row['analysis_id']}"
+            elif row["question_id"]:
+                resource_key = f"question:{row['question_id']}"
+            elif row["type"] == "index_update":
+                try:
+                    index_payload = json.loads(row["payload_json"] or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    index_payload = {}
+                target_type = str(index_payload.get("target_type") or "")
+                target_id = str(index_payload.get("target_id") or "")
+                resource_key = row["dedupe_key"] or (
+                    f"index:{target_type}:{target_id}" if target_type and target_id else None
+                )
+            else:
+                resource_key = None
             if resource_key:
                 active = connection.execute(
                     "SELECT id, status FROM jobs WHERE dedupe_key = ? AND status IN ('queued', 'running') LIMIT 1",
@@ -253,7 +295,7 @@ def build_analysis_router(deps: AnalysisRouterDependencies) -> APIRouter:
         return {"job_id": new_job_id, "analysis_id": row["analysis_id"], "question_id": row["question_id"], "status": "queued"}
 
     @router.get("/api/v1/analyses", tags=["Анализ"], summary="Получить список заданий анализа")
-    def list_analyses(limit: int = 20, cursor: Optional[str] = None, status: Optional[str] = None, streamer_id: Optional[str] = None) -> dict[str, Any]:
+    def list_analyses(limit: int = 20, cursor: Optional[str] = None, status: Optional[str] = None, streamer_id: Optional[UUIDString] = None) -> dict[str, Any]:
         if not 1 <= limit <= 100:
             raise HTTPException(422, "Параметр limit должен быть от 1 до 100.")
         conditions: list[str] = []
@@ -294,7 +336,7 @@ def build_analysis_router(deps: AnalysisRouterDependencies) -> APIRouter:
         return {"items": result, "next_cursor": next_cursor}
 
     @router.get("/api/v1/analyses/{analysis_id}", tags=["Анализ"], summary="Получить результат анализа")
-    def get_analysis(analysis_id: str) -> dict[str, Any]:
+    def get_analysis(analysis_id: UUIDString) -> dict[str, Any]:
         with deps.db_factory() as connection:
             row = connection.execute(
                 """SELECT analyses.*, assets.title, assets.filename,
@@ -326,7 +368,7 @@ def build_analysis_router(deps: AnalysisRouterDependencies) -> APIRouter:
         return result
 
     @router.get("/api/v1/analyses/{analysis_id}/revisions", tags=["Анализ"], summary="Получить историю ревизий анализа")
-    def list_analysis_revisions(analysis_id: str) -> dict[str, Any]:
+    def list_analysis_revisions(analysis_id: UUIDString) -> dict[str, Any]:
         with deps.db_factory() as connection:
             if not connection.execute("SELECT 1 FROM analyses WHERE id = ?", (analysis_id,)).fetchone():
                 raise HTTPException(404, "Анализ не найден.")
@@ -346,16 +388,23 @@ def build_analysis_router(deps: AnalysisRouterDependencies) -> APIRouter:
         return {"items": items, "current_revision": items[0]["revision"] if items else None}
 
     @router.post("/api/v1/analyses/{analysis_id}/revisions/{revision}/restore", tags=["Анализ"], summary="Восстановить ревизию анализа")
-    def restore_analysis_revision(analysis_id: str, revision: int) -> dict[str, Any]:
+    def restore_analysis_revision(
+        analysis_id: UUIDString,
+        revision: int,
+        expected_revision: int = Query(..., ge=1, description="Текущая ревизия анализа, которую клиент видел перед восстановлением."),
+    ) -> dict[str, Any]:
         if revision < 1:
             raise HTTPException(422, "Номер ревизии должен быть положительным.")
         deps.ensure_queue_capacity()
         timestamp = deps.now_factory()
         index_job_id = str(uuid.uuid4())
         with deps.db_factory() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             analysis = connection.execute("SELECT id, revision FROM analyses WHERE id = ?", (analysis_id,)).fetchone()
             if not analysis:
                 raise HTTPException(404, "Анализ не найден.")
+            if expected_revision != analysis["revision"]:
+                raise HTTPException(409, "REVISION_CONFLICT: анализ уже изменился.")
             source = connection.execute(
                 "SELECT summary, structured_result, transcript, audio_events, warnings FROM analysis_revisions WHERE analysis_id = ? AND revision = ?",
                 (analysis_id, revision),
@@ -452,15 +501,15 @@ def build_analysis_router(deps: AnalysisRouterDependencies) -> APIRouter:
         return {"items": items, "next_cursor": next_cursor}
 
     @router.get("/api/v1/analyses/{analysis_id}/segments", tags=["Анализ"], summary="Получить сегменты анализа")
-    def list_analysis_segments(analysis_id: str, limit: int = 20, cursor: Optional[str] = None) -> dict[str, Any]:
+    def list_analysis_segments(analysis_id: UUIDString, limit: int = 20, cursor: Optional[str] = None) -> dict[str, Any]:
         return analysis_evidence_page("segments", analysis_id, limit, cursor)
 
     @router.get("/api/v1/analyses/{analysis_id}/events", tags=["Анализ"], summary="Получить события анализа")
-    def list_analysis_events(analysis_id: str, limit: int = 20, cursor: Optional[str] = None) -> dict[str, Any]:
+    def list_analysis_events(analysis_id: UUIDString, limit: int = 20, cursor: Optional[str] = None) -> dict[str, Any]:
         return analysis_evidence_page("events", analysis_id, limit, cursor)
 
     @router.get("/api/v1/analyses/{analysis_id}/frames", tags=["Анализ"], summary="Получить выборку кадров анализа")
-    def list_analysis_frames(analysis_id: str, limit: int = 20, cursor: Optional[str] = None) -> dict[str, Any]:
+    def list_analysis_frames(analysis_id: UUIDString, limit: int = 20, cursor: Optional[str] = None) -> dict[str, Any]:
         if not 1 <= limit <= 100:
             raise HTTPException(422, "Параметр limit должен быть от 1 до 100.")
         cursor_values = deps.decode_cursor(cursor)
@@ -483,7 +532,7 @@ def build_analysis_router(deps: AnalysisRouterDependencies) -> APIRouter:
         return {"items": items, "next_cursor": next_cursor}
 
     @router.get("/api/v1/analyses/{analysis_id}/frames/{frame_id}/content", tags=["Анализ"], summary="Получить изображение кадра")
-    def analysis_frame_content(analysis_id: str, frame_id: str) -> FileResponse:
+    def analysis_frame_content(analysis_id: UUIDString, frame_id: UUIDString) -> FileResponse:
         with deps.db_factory() as connection:
             frame = connection.execute("SELECT path FROM frames WHERE id = ? AND analysis_id = ?", (frame_id, analysis_id)).fetchone()
         if not frame:

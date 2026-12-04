@@ -1,0 +1,28 @@
+{
+  "visual": {
+    "id": "mlx-community/Qwen3.5-4B-4bit",
+    "revision": "0e7ffd5c629ef7719d4cbc04069232580bfa9d9c",
+    "runtime": "mlx-vlm==0.8.1"
+  },
+  "speech": {
+    "id": "mlx-community/whisper-large-v3-turbo",
+    "revision": "a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb",
+    "runtime": "mlx-audio==0.6.8",
+    "local_path": "data/models/whisper-large-v3-turbo"
+  },
+  "embedding": {
+    "id": "Qwen/Qwen3-Embedding-0.6B",
+    "revision": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3",
+    "runtime": "transformers==5.24.0",
+    "dimension": 1024
+  },
+  "audio_events": {
+    "id": "data/models/yamnet",
+    "revision": "9f55e85f335fbc29eefdb2a4568f5c52ed219bac9e8e4e5e38bfb3ae44f77909",
+    "runtime": "tensorflow==2.20.0"
+  },
+  "notes": [
+    "Веса не хранятся в Git; перед запуском их нужно скачать или положить в локальный кэш.",
+    "Для другого набора весов обновите соответствующие ревизии и повторите индексацию."
+  ]
+}

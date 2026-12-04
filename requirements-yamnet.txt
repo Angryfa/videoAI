@@ -1,0 +1,4 @@
+# Separate CPU audio-event runtime. The YAMNet SavedModel itself is kept out
+# of Git because it is a binary model artifact.
+tensorflow==2.20.0
+

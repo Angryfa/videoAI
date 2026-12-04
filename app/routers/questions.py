@@ -10,7 +10,7 @@ from typing import Any, Callable, Optional
 
 from fastapi import APIRouter, Header, HTTPException
 
-from app.schemas import QuestionCreate
+from app.schemas import QuestionCreate, UUIDString
 
 
 @dataclass(frozen=True)
@@ -26,6 +26,13 @@ class QuestionRouterDependencies:
     store_idempotent_response: Callable[[Optional[str], str, str, dict[str, Any]], None]
     release_idempotent_response: Callable[[Optional[str], str, str], None]
     ensure_queue_capacity: Callable[[], None]
+    # Optional callbacks keep the router compatible with small integrations
+    # and test adapters while allowing every queued question to carry an
+    # immutable model/configuration snapshot.
+    model_config: Optional[Callable[[], dict[str, Any]]] = None
+    deployed_model_revision: Optional[Callable[[dict[str, Any]], str]] = None
+    model_config_revision: Optional[Callable[[dict[str, Any]], str]] = None
+    prompt_revision: str = "qwen-question-v1"
 
 
 def build_question_router(deps: QuestionRouterDependencies) -> APIRouter:
@@ -49,7 +56,27 @@ def build_question_router(deps: QuestionRouterDependencies) -> APIRouter:
                 "recorded_from": None,
                 "recorded_to": None,
             }
+            settings = deps.model_config() if deps.model_config is not None else {}
+            # JSON round-tripping makes the persisted snapshot independent
+            # from a mutable settings object and guarantees API-safe values.
+            settings_snapshot = json.loads(json.dumps(settings, ensure_ascii=False, default=str))
+            model_id = str(settings_snapshot.get("model") or "") or None
+            model_revision = (
+                deps.deployed_model_revision(settings_snapshot)
+                if deps.deployed_model_revision is not None
+                else (str(settings_snapshot.get("model_revision")) if settings_snapshot.get("model_revision") else None)
+            )
+            config_revision = (
+                deps.model_config_revision(settings_snapshot)
+                if deps.model_config_revision is not None
+                else None
+            )
+            embedding_index_version = settings_snapshot.get("embedding_index_version")
             with deps.db_factory() as connection:
+                knowledge_state = connection.execute(
+                    "SELECT revision FROM knowledge_state WHERE id = 1"
+                ).fetchone()
+                knowledge_revision = int(knowledge_state["revision"] if knowledge_state else 0)
                 if payload.conversation_id and not connection.execute("SELECT 1 FROM conversations WHERE id = ?", (conversation_id,)).fetchone():
                     raise HTTPException(404, "Диалог не найден.")
                 profile_revision = None
@@ -60,6 +87,10 @@ def build_question_router(deps: QuestionRouterDependencies) -> APIRouter:
                     profile_revision = profile["revision"]
                 scope_streamers = payload.scope.streamer_ids if payload.scope else payload.streamer_ids
                 scope_assets = payload.scope.asset_ids if payload.scope else payload.asset_ids
+                if payload.scope and payload.streamer_ids and set(payload.streamer_ids) != set(payload.scope.streamer_ids):
+                    raise HTTPException(422, "Область вопроса задана неоднозначно: streamer_ids не совпадает со scope.streamer_ids.")
+                if payload.scope and payload.asset_ids and set(payload.asset_ids) != set(payload.scope.asset_ids):
+                    raise HTTPException(422, "Область вопроса задана неоднозначно: asset_ids не совпадает со scope.asset_ids.")
                 if scope_streamers:
                     placeholders = ",".join("?" for _ in scope_streamers)
                     found_streamers = connection.execute(
@@ -70,12 +101,41 @@ def build_question_router(deps: QuestionRouterDependencies) -> APIRouter:
                         raise HTTPException(422, "EMPTY_SCOPE: один или несколько стримеров не найдены.")
                 if scope_assets:
                     placeholders = ",".join("?" for _ in scope_assets)
-                    found_assets = connection.execute(
-                        "SELECT COUNT(*) FROM assets WHERE id IN (" + placeholders + ")",
+                    asset_rows = connection.execute(
+                        "SELECT id, streamer_id FROM assets WHERE id IN (" + placeholders + ")",
                         scope_assets,
-                    ).fetchone()[0]
-                    if found_assets != len(set(scope_assets)):
+                    ).fetchall()
+                    if len(asset_rows) != len(set(scope_assets)):
                         raise HTTPException(422, "EMPTY_SCOPE: один или несколько материалов не найдены.")
+                    if scope_streamers:
+                        allowed_streamers = set(scope_streamers)
+                        mismatched = [
+                            row["id"] for row in asset_rows
+                            if row["streamer_id"] is None or row["streamer_id"] not in allowed_streamers
+                        ]
+                        if mismatched:
+                            raise HTTPException(
+                                422,
+                                "EMPTY_SCOPE: выбранные материалы принадлежат другому стримеру или не привязаны к нему.",
+                            )
+                if payload.image_asset_ids:
+                    if len(payload.image_asset_ids) != len(set(payload.image_asset_ids)):
+                        raise HTTPException(422, "image_asset_ids не должны содержать повторяющиеся идентификаторы.")
+                    image_placeholders = ",".join("?" for _ in payload.image_asset_ids)
+                    image_rows = connection.execute(
+                        "SELECT id, media_type, streamer_id FROM assets WHERE id IN (" + image_placeholders + ")",
+                        payload.image_asset_ids,
+                    ).fetchall()
+                    if len(image_rows) != len(payload.image_asset_ids) or any(
+                        not str(row["media_type"] or "").startswith("image/") for row in image_rows
+                    ):
+                        raise HTTPException(422, "image_asset_ids должны ссылаться только на загруженные изображения.")
+                    if scope_assets and not set(payload.image_asset_ids).issubset(set(scope_assets)):
+                        raise HTTPException(422, "EMPTY_SCOPE: выбранные изображения не входят в область вопроса.")
+                    if scope_streamers:
+                        allowed_streamers = set(scope_streamers)
+                        if any(row["streamer_id"] is None or row["streamer_id"] not in allowed_streamers for row in image_rows):
+                            raise HTTPException(422, "EMPTY_SCOPE: выбранные изображения принадлежат другому стримеру или не привязаны к нему.")
                 connection.execute(
                     "INSERT INTO conversations (id, title, created_at, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at",
                     (conversation_id, payload.question[:100], timestamp, timestamp),
@@ -83,8 +143,10 @@ def build_question_router(deps: QuestionRouterDependencies) -> APIRouter:
                 connection.execute(
                     """INSERT INTO questions
                        (id, conversation_id, question, answer, image_asset_ids, mode,
-                        profile_id, profile_revision, scope_json, status, created_at, updated_at)
-                       VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, 'queued', ?, ?)""",
+                        profile_id, profile_revision, model_id, model_revision,
+                        model_config_revision, processing_config, prompt_revision,
+                        embedding_index_version, knowledge_revision, scope_json, status, created_at, updated_at)
+                       VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)""",
                     (
                         question_id,
                         conversation_id,
@@ -93,6 +155,13 @@ def build_question_router(deps: QuestionRouterDependencies) -> APIRouter:
                         payload.mode,
                         payload.profile_id,
                         profile_revision,
+                        model_id,
+                        model_revision,
+                        config_revision,
+                        json.dumps(settings_snapshot, ensure_ascii=False),
+                        deps.prompt_revision,
+                        str(embedding_index_version) if embedding_index_version is not None else None,
+                        knowledge_revision,
                         json.dumps(scope_payload, ensure_ascii=False),
                         timestamp,
                         timestamp,
@@ -103,7 +172,19 @@ def build_question_router(deps: QuestionRouterDependencies) -> APIRouter:
                     "INSERT INTO jobs (id, type, question_id, dedupe_key, status, stage, progress, payload_json, attempt, created_at, updated_at) VALUES (?, 'question', ?, ?, 'queued', 'queued', ?, ?, 1, ?, ?)",
                     (job_id, question_id, f"question:{question_id}", json.dumps({"processed_units": 0, "total_units": 1}), json.dumps(payload.model_dump(), ensure_ascii=False), timestamp, timestamp),
                 )
-            response = {"question_id": question_id, "conversation_id": conversation_id, "job_id": job_id, "status": "queued", "answer": None}
+            response = {
+                "question_id": question_id,
+                "conversation_id": conversation_id,
+                "job_id": job_id,
+                "status": "queued",
+                "answer": None,
+                "model_id": model_id,
+                "model_revision": model_revision,
+                "model_config_revision": config_revision,
+                "prompt_revision": deps.prompt_revision,
+                "embedding_index_version": embedding_index_version,
+                "knowledge_revision": knowledge_revision,
+            }
             deps.store_idempotent_response(idempotency_key, "/api/v1/questions", request_hash, response)
             return response
         except Exception:
@@ -111,7 +192,7 @@ def build_question_router(deps: QuestionRouterDependencies) -> APIRouter:
             raise
 
     @router.get("/api/v1/questions/{question_id}", tags=["Вопросы"], summary="Получить ответ на вопрос")
-    def get_question(question_id: str) -> dict[str, Any]:
+    def get_question(question_id: UUIDString) -> dict[str, Any]:
         with deps.db_factory() as connection:
             row = connection.execute(
                 """SELECT questions.*, jobs.id AS job_id, jobs.status AS job_status,
@@ -130,6 +211,7 @@ def build_question_router(deps: QuestionRouterDependencies) -> APIRouter:
         result["sources"] = json.loads(result.get("sources") or "[]")
         result["scope"] = json.loads(result.get("scope_json") or "{}")
         result.pop("scope_json", None)
+        result["processing_config"] = json.loads(result.get("processing_config") or "{}")
         result["insufficient_evidence"] = bool(result.get("insufficient_evidence"))
         result["warnings"] = json.loads(result.get("warnings") or "[]")
         if result.get("job_progress"):
@@ -163,7 +245,7 @@ def build_question_router(deps: QuestionRouterDependencies) -> APIRouter:
         return {"items": items, "next_cursor": next_cursor}
 
     @router.get("/api/v1/conversations/{conversation_id}", tags=["Вопросы"], summary="Получить сообщения диалога")
-    def get_conversation(conversation_id: str, limit: int = 20, cursor: Optional[str] = None) -> dict[str, Any]:
+    def get_conversation(conversation_id: UUIDString, limit: int = 20, cursor: Optional[str] = None) -> dict[str, Any]:
         if not 1 <= limit <= 100:
             raise HTTPException(422, "Параметр limit должен быть от 1 до 100.")
         cursor_values = deps.decode_cursor(cursor)
@@ -190,6 +272,7 @@ def build_question_router(deps: QuestionRouterDependencies) -> APIRouter:
             item["sources"] = json.loads(item.get("sources") or "[]")
             item["scope"] = json.loads(item.get("scope_json") or "{}")
             item.pop("scope_json", None)
+            item["processing_config"] = json.loads(item.get("processing_config") or "{}")
             item["insufficient_evidence"] = bool(item.get("insufficient_evidence"))
             item["warnings"] = json.loads(item.get("warnings") or "[]")
             result["questions"].append(item)

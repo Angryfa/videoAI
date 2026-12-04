@@ -46,6 +46,12 @@ def run_whisper_transcription(
         if extract.returncode != 0:
             raise RuntimeError(f"Не удалось извлечь аудио для Whisper: {extract.stderr[-1000:]}")
         command = [whisper_bin, "--model", whisper_model, "--audio", audio_path, "--output-path", output_base, "--format", "json", "--language", str(settings.get("whisper_language", "ru")), "--max-tokens", str(settings.get("whisper_max_tokens", 4096))]
+        # mlx-audio exposes Whisper's initial_prompt through gen-kwargs.  The
+        # profile dictionary is passed as a hint only; it never replaces the
+        # recognized audio and is therefore still auditable in the transcript.
+        initial_prompt = str(settings.get("whisper_initial_prompt") or "").strip()
+        if initial_prompt:
+            command.extend(["--gen-kwargs", json.dumps({"initial_prompt": initial_prompt}, ensure_ascii=False)])
         def heartbeat_once() -> None:
             if job_id and heartbeat:
                 heartbeat(job_id, "transcription")

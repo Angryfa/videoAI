@@ -43,7 +43,7 @@ def cached_response(
     if not row:
         return None
     if row["request_hash"] != request_hash:
-        raise HTTPException(409, "Этот Idempotency-Key уже использован с другими данными.")
+        raise HTTPException(409, "IDEMPOTENCY_CONFLICT: этот Idempotency-Key уже использован с другими данными.")
     return json.loads(row["response_json"])
 
 
@@ -76,7 +76,7 @@ def claim_or_cached_response(
         ).fetchone()
         if row:
             if row["request_hash"] != request_hash:
-                raise HTTPException(409, "Этот Idempotency-Key уже использован с другими данными.")
+                raise HTTPException(409, "IDEMPOTENCY_CONFLICT: этот Idempotency-Key уже использован с другими данными.")
             state = row["state"] if "state" in row.keys() else "completed"
             if state == "completed":
                 return json.loads(row["response_json"])
@@ -97,7 +97,7 @@ def claim_or_cached_response(
             if not stale:
                 raise HTTPException(
                     409,
-                    "Запрос с этим Idempotency-Key уже выполняется.",
+                    "IDEMPOTENCY_IN_PROGRESS: запрос с этим Idempotency-Key уже выполняется.",
                     headers={"Retry-After": "5"},
                 )
             connection.execute(

@@ -18,7 +18,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, Header, HTTPException, Response
 from fastapi.responses import FileResponse
 
-from app.schemas import AccessUpdate, LoginCreate, UserCreate
+from app.schemas import AccessUpdate, LoginCreate, UserCreate, UUIDString
 from app.services.processes import run_process
 
 
@@ -149,7 +149,7 @@ def build_access_router(dependencies: AccessRouterDependencies) -> APIRouter:
         return {"items": items, "next_cursor": next_cursor, "active_count": active_count, "revoked_count": revoked_count}
 
     @router.patch("/api/v1/admin/users/{user_id}/access", tags=["Администрирование"], summary="Изменить доступ пользователя")
-    def admin_update_access(user_id: str, payload: AccessUpdate, authorization: Optional[str] = Header(None)) -> dict[str, Any]:
+    def admin_update_access(user_id: UUIDString, payload: AccessUpdate, authorization: Optional[str] = Header(None)) -> dict[str, Any]:
         dependencies.require_admin(authorization)
         with db() as connection:
             target = connection.execute("SELECT id, role FROM users WHERE id = ?", (user_id,)).fetchone()
@@ -166,7 +166,7 @@ def build_access_router(dependencies: AccessRouterDependencies) -> APIRouter:
         return row_dict(row)
 
     @router.post("/api/v1/admin/users/{user_id}/tokens", status_code=201, tags=["Администрирование"], summary="Выдать новый токен пользователю")
-    def admin_issue_token(user_id: str, authorization: Optional[str] = Header(None)) -> dict[str, Any]:
+    def admin_issue_token(user_id: UUIDString, authorization: Optional[str] = Header(None)) -> dict[str, Any]:
         dependencies.require_admin(authorization)
         raw_token = secrets.token_urlsafe(32)
         timestamp = now()
@@ -182,7 +182,7 @@ def build_access_router(dependencies: AccessRouterDependencies) -> APIRouter:
         return {"id": token_id, "user_id": user_id, "username": user["username"], "role": user["role"], "access_enabled": bool(user["access_enabled"]), "access_token": raw_token, "token_type": "bearer", "created_at": timestamp}
 
     @router.patch("/api/v1/admin/tokens/{token_id}/revoke", tags=["Администрирование"], summary="Запретить токен")
-    def admin_revoke_token(token_id: str, authorization: Optional[str] = Header(None)) -> dict[str, str]:
+    def admin_revoke_token(token_id: UUIDString, authorization: Optional[str] = Header(None)) -> dict[str, str]:
         dependencies.require_admin(authorization)
         with db() as connection:
             token = connection.execute(
@@ -203,7 +203,7 @@ def build_access_router(dependencies: AccessRouterDependencies) -> APIRouter:
         return {"status": "revoked"}
 
     @router.delete("/api/v1/admin/tokens/{token_id}", status_code=204, tags=["Администрирование"], summary="Удалить токен")
-    def admin_delete_token(token_id: str, authorization: Optional[str] = Header(None)) -> Response:
+    def admin_delete_token(token_id: UUIDString, authorization: Optional[str] = Header(None)) -> Response:
         dependencies.require_admin(authorization)
         with db() as connection:
             token = connection.execute(

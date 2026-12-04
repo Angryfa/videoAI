@@ -47,6 +47,7 @@ def upgrade_schema(connection: sqlite3.Connection, save_result_revision: SaveRes
         "structured_result": "ALTER TABLE analyses ADD COLUMN structured_result TEXT NOT NULL DEFAULT '{}'",
         "model_id": "ALTER TABLE analyses ADD COLUMN model_id TEXT",
         "model_revision": "ALTER TABLE analyses ADD COLUMN model_revision TEXT",
+        "model_config_revision": "ALTER TABLE analyses ADD COLUMN model_config_revision TEXT",
         "profile_revision": "ALTER TABLE analyses ADD COLUMN profile_revision INTEGER",
         "processing_config": "ALTER TABLE analyses ADD COLUMN processing_config TEXT NOT NULL DEFAULT '{}'",
     }
@@ -145,6 +146,8 @@ def upgrade_schema(connection: sqlite3.Connection, save_result_revision: SaveRes
         connection.execute("ALTER TABLE streamers ADD COLUMN channels TEXT NOT NULL DEFAULT '[]'")
     if "revision" not in streamer_columns:
         connection.execute("ALTER TABLE streamers ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
+    if "author_id" not in streamer_columns:
+        connection.execute("ALTER TABLE streamers ADD COLUMN author_id TEXT")
     connection.execute(
         """CREATE TABLE IF NOT EXISTS streamer_revisions (
             id TEXT PRIMARY KEY,
@@ -154,12 +157,16 @@ def upgrade_schema(connection: sqlite3.Connection, save_result_revision: SaveRes
             aliases TEXT NOT NULL DEFAULT '[]',
             channels TEXT NOT NULL DEFAULT '[]',
             description TEXT NOT NULL DEFAULT '',
+            author_id TEXT,
             created_at TEXT NOT NULL,
             FOREIGN KEY(streamer_id) REFERENCES streamers(id)
         )"""
     )
+    streamer_revision_columns = {row[1] for row in connection.execute("PRAGMA table_info(streamer_revisions)").fetchall()}
+    if "author_id" not in streamer_revision_columns:
+        connection.execute("ALTER TABLE streamer_revisions ADD COLUMN author_id TEXT")
     existing_streamers = connection.execute(
-        "SELECT id, display_name, aliases, channels, description, revision, created_at FROM streamers"
+        "SELECT id, display_name, aliases, channels, description, author_id, revision, created_at FROM streamers"
     ).fetchall()
     for streamer in existing_streamers:
         if not connection.execute(
@@ -168,8 +175,8 @@ def upgrade_schema(connection: sqlite3.Connection, save_result_revision: SaveRes
         ).fetchone():
             connection.execute(
                 """INSERT INTO streamer_revisions
-                   (id, streamer_id, revision, display_name, aliases, channels, description, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                   (id, streamer_id, revision, display_name, aliases, channels, description, author_id, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     str(uuid.uuid4()),
                     streamer["id"],
@@ -178,6 +185,7 @@ def upgrade_schema(connection: sqlite3.Connection, save_result_revision: SaveRes
                     streamer["aliases"],
                     streamer["channels"],
                     streamer["description"],
+                    streamer["author_id"],
                     streamer["created_at"],
                 ),
             )
@@ -195,6 +203,13 @@ def upgrade_schema(connection: sqlite3.Connection, save_result_revision: SaveRes
         "mode": "ALTER TABLE questions ADD COLUMN mode TEXT NOT NULL DEFAULT 'knowledge'",
         "profile_id": "ALTER TABLE questions ADD COLUMN profile_id TEXT",
         "profile_revision": "ALTER TABLE questions ADD COLUMN profile_revision INTEGER",
+        "model_id": "ALTER TABLE questions ADD COLUMN model_id TEXT",
+        "model_revision": "ALTER TABLE questions ADD COLUMN model_revision TEXT",
+        "model_config_revision": "ALTER TABLE questions ADD COLUMN model_config_revision TEXT",
+        "processing_config": "ALTER TABLE questions ADD COLUMN processing_config TEXT NOT NULL DEFAULT '{}'",
+        "prompt_revision": "ALTER TABLE questions ADD COLUMN prompt_revision TEXT NOT NULL DEFAULT 'qwen-question-v1'",
+        "embedding_index_version": "ALTER TABLE questions ADD COLUMN embedding_index_version TEXT",
+        "knowledge_revision": "ALTER TABLE questions ADD COLUMN knowledge_revision INTEGER NOT NULL DEFAULT 0",
         "scope_json": "ALTER TABLE questions ADD COLUMN scope_json TEXT NOT NULL DEFAULT '{}'",
     }
     for column, statement in question_migrations.items():
@@ -231,6 +246,35 @@ def upgrade_schema(connection: sqlite3.Connection, save_result_revision: SaveRes
     for column, statement in job_migrations.items():
         if column not in job_columns:
             connection.execute(statement)
+
+    # Embeddings are versioned so a model change cannot silently compare
+    # vectors with a different dimension or tokenisation contract. Existing
+    # rows are deliberately marked legacy and require explicit reindexing.
+    for table in ("analysis_embeddings", "knowledge_embeddings", "search_chunks"):
+        columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})").fetchall()}
+        if "index_version" not in columns:
+            connection.execute(
+                f"ALTER TABLE {table} ADD COLUMN index_version TEXT NOT NULL DEFAULT 'legacy'"
+            )
+        if "model_id" not in columns:
+            connection.execute(f"ALTER TABLE {table} ADD COLUMN model_id TEXT")
+        if "model_revision" not in columns:
+            connection.execute(f"ALTER TABLE {table} ADD COLUMN model_revision TEXT")
+        if "dimension" not in columns:
+            connection.execute(f"ALTER TABLE {table} ADD COLUMN dimension INTEGER")
+
+    profile_columns = {row[1] for row in connection.execute("PRAGMA table_info(profiles)").fetchall()}
+    profile_revision_columns = {row[1] for row in connection.execute("PRAGMA table_info(profile_revisions)").fetchall()}
+    for table, columns in (("profiles", profile_columns), ("profile_revisions", profile_revision_columns)):
+        for column, definition in (
+            ("topics", "TEXT NOT NULL DEFAULT '[]'"),
+            ("entities", "TEXT NOT NULL DEFAULT '[]'"),
+            ("term_dictionary", "TEXT NOT NULL DEFAULT '{}'"),
+            ("response_format", "TEXT NOT NULL DEFAULT 'summary'"),
+            ("author_id", "TEXT"),
+        ):
+            if column not in columns:
+                connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
     # A retry is a new attempt of the same logical resource, not a second
     # active resource.  Backfill a stable key for old jobs before installing
@@ -317,6 +361,20 @@ def upgrade_schema(connection: sqlite3.Connection, save_result_revision: SaveRes
     for column, definition in (("author_id", "TEXT"), ("valid_from", "TEXT"), ("valid_to", "TEXT")):
         if column not in knowledge_revision_columns:
             connection.execute(f"ALTER TABLE knowledge_revisions ADD COLUMN {column} {definition}")
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS knowledge_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            revision INTEGER NOT NULL DEFAULT 0
+        )"""
+    )
+    connection.execute("INSERT OR IGNORE INTO knowledge_state (id, revision) VALUES (1, 0)")
+    knowledge_revision_max = connection.execute(
+        "SELECT COALESCE(MAX(revision), 0) FROM knowledge_items"
+    ).fetchone()[0]
+    connection.execute(
+        "UPDATE knowledge_state SET revision = MAX(revision, ?) WHERE id = 1",
+        (int(knowledge_revision_max or 0),),
+    )
 
     idempotency_columns = {row[1] for row in connection.execute("PRAGMA table_info(idempotency_keys)").fetchall()}
     if "state" not in idempotency_columns:
@@ -333,9 +391,34 @@ def upgrade_schema(connection: sqlite3.Connection, save_result_revision: SaveRes
             heartbeat_at TEXT NOT NULL
         )"""
     )
+    # Short-lived, resource-scoped URLs let native browser media elements make
+    # their own Range requests without exposing a Bearer token in the URL.
+    # The ticket is never a general session credential and is invalid after
+    # its expiry timestamp.
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS media_access_tickets (
+            id TEXT PRIMARY KEY,
+            token_hash TEXT NOT NULL UNIQUE,
+            user_id TEXT NOT NULL,
+            asset_id TEXT,
+            frame_id TEXT,
+            expires_at TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            CHECK ((asset_id IS NOT NULL AND frame_id IS NULL) OR (asset_id IS NULL AND frame_id IS NOT NULL)),
+            FOREIGN KEY(user_id) REFERENCES users(id),
+            FOREIGN KEY(asset_id) REFERENCES assets(id),
+            FOREIGN KEY(frame_id) REFERENCES frames(id)
+        )"""
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_media_access_tickets_expiry "
+        "ON media_access_tickets(expires_at)"
+    )
 
     existing_profiles = connection.execute(
-        "SELECT id, name, instructions, categories, language, revision, created_at FROM profiles"
+        """SELECT id, name, instructions, categories, language, topics, entities,
+                  term_dictionary, response_format, author_id, revision, created_at
+           FROM profiles"""
     ).fetchall()
     for profile in existing_profiles:
         if not connection.execute(
@@ -343,18 +426,53 @@ def upgrade_schema(connection: sqlite3.Connection, save_result_revision: SaveRes
             (profile["id"], profile["revision"]),
         ).fetchone():
             connection.execute(
-                "INSERT INTO profile_revisions VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                """INSERT INTO profile_revisions
+                   (id, profile_id, revision, name, instructions, categories, language,
+                    topics, entities, term_dictionary, response_format, author_id, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
-                    str(uuid.uuid4()),
-                    profile["id"],
-                    profile["revision"],
-                    profile["name"],
-                    profile["instructions"],
-                    profile["categories"],
-                    profile["language"],
-                    profile["created_at"],
+                    str(uuid.uuid4()), profile["id"], profile["revision"],
+                    profile["name"], profile["instructions"], profile["categories"],
+                    profile["language"], profile["topics"], profile["entities"],
+                    profile["term_dictionary"], profile["response_format"], profile["author_id"], profile["created_at"],
                 ),
             )
+
+    # Keep migration bookkeeping explicit even though all current changes are
+    # additive and idempotent.  This makes startup diagnostics and future
+    # upgrades auditable without relying on the shape of the live schema.
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS schema_migrations (
+            version TEXT PRIMARY KEY,
+            applied_at TEXT NOT NULL
+        )"""
+    )
+    connection.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, datetime('now'))",
+        ("2026-12-03-audit-v2",),
+    )
+    connection.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, datetime('now'))",
+        ("2026-12-04-media-access-tickets",),
+    )
+    connection.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, datetime('now'))",
+        ("2026-12-04-embedding-model-revision",),
+    )
+
+    # These indexes keep the queue, cursor pages, active evidence and scoped
+    # searches bounded as the archive grows.
+    for statement in (
+        "CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs(status, created_at, id)",
+        "CREATE INDEX IF NOT EXISTS idx_assets_streamer_created ON assets(streamer_id, created_at, id)",
+        "CREATE INDEX IF NOT EXISTS idx_analyses_asset_status ON analyses(asset_id, status, updated_at)",
+        "CREATE INDEX IF NOT EXISTS idx_segments_analysis_created ON segments(analysis_id, created_at, id)",
+        "CREATE INDEX IF NOT EXISTS idx_events_analysis_time ON events(analysis_id, start_sec, created_at, id)",
+        "CREATE INDEX IF NOT EXISTS idx_questions_conversation_created ON questions(conversation_id, created_at, id)",
+        "CREATE INDEX IF NOT EXISTS idx_knowledge_active_streamer ON knowledge_items(active, streamer_id, updated_at, id)",
+        "CREATE INDEX IF NOT EXISTS idx_tokens_user_revoked ON api_tokens(user_id, revoked_at)",
+    ):
+        connection.execute(statement)
 
     existing_knowledge = connection.execute(
         "SELECT id, kind, text, source, author_id, valid_from, valid_to, active, revision, created_at FROM knowledge_items"

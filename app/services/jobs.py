@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import resource
 import sqlite3
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -58,6 +60,20 @@ def progress_payload(raw: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def process_memory_mb() -> Optional[float]:
+    """Return the process peak RSS in MiB when the platform exposes it."""
+    try:
+        value = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+    # macOS reports bytes, Linux reports KiB.
+    if sys.platform == "darwin":
+        value /= 1024 * 1024
+    else:
+        value /= 1024
+    return round(value, 2)
+
+
 def set_job_progress(
     job_id: str,
     *,
@@ -93,6 +109,9 @@ def set_job_progress(
             progress["total_units"] = total_units
         progress.setdefault("unit", "stage")
         progress["last_heartbeat_at"] = timestamp
+        memory_mb = process_memory_mb()
+        if memory_mb is not None:
+            progress["peak_memory_mb"] = max(float(progress.get("peak_memory_mb", 0) or 0), memory_mb)
         queue_wait = duration_ms(row["created_at"], row["started_at"])
         if queue_wait is not None:
             progress["queue_wait_ms"] = queue_wait
@@ -134,6 +153,9 @@ def terminal_progress(
     progress["unit"] = progress.get("unit", "stage")
     progress["finished_at"] = timestamp
     progress["last_heartbeat_at"] = timestamp
+    memory_mb = process_memory_mb()
+    if memory_mb is not None:
+        progress["peak_memory_mb"] = max(float(progress.get("peak_memory_mb", 0) or 0), memory_mb)
     progress["terminal_stage"] = terminal_stage
     progress.pop("stage_started_at", None)
     return json.dumps(progress, ensure_ascii=False), timestamp
@@ -146,6 +168,7 @@ __all__ = [
     "check_cancellation",
     "duration_ms",
     "progress_payload",
+    "process_memory_mb",
     "set_job_progress",
     "terminal_progress",
 ]

@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Optional
 
 
+
 ROOT = Path(__file__).resolve().parents[1]
 DB_PATH = ROOT / "data" / "app.db"
 UPLOADS_PATH = ROOT / "data" / "uploads"
@@ -40,6 +41,24 @@ def make_manifest(stage: Path) -> dict:
         if path.is_file() and path.name != "manifest.json":
             files.append({"path": str(path.relative_to(stage)), "size": path.stat().st_size, "sha256": sha256(path)})
     return {"created_at": datetime.now(timezone.utc).isoformat(), "files": files}
+
+
+def configured_retention_days() -> int:
+    try:
+        settings = json.loads((ROOT / "config" / "app.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        settings = {}
+    try:
+        return max(0, int(settings.get("backup_retention_days", 30)))
+    except (AttributeError, TypeError, ValueError):
+        return 30
+
+
+def archive_files(archive: tarfile.TarFile, stage: Path) -> None:
+    """Add each file exactly once; adding parent directories recursively duplicates files."""
+    for path in sorted(stage.rglob("*")):
+        if path.is_file():
+            archive.add(path, arcname=str(path.relative_to(stage)), recursive=False)
 
 
 def extract_safe(archive: tarfile.TarFile, destination: Path) -> None:
@@ -70,15 +89,67 @@ def backup(destination: Path) -> Path:
             integrity = target_connection.execute("PRAGMA integrity_check").fetchone()[0]
             if integrity != "ok":
                 raise SystemExit(f"Проверка базы не пройдена: {integrity}")
+            referenced = []
+            for table in ("assets", "frames"):
+                try:
+                    referenced.extend(row[0] for row in source_connection.execute(
+                        f"SELECT path FROM {table} WHERE path IS NOT NULL"
+                    ).fetchall())
+                except sqlite3.Error:
+                    continue
+            missing = [path for path in referenced if not Path(path).is_file()]
+            if missing:
+                raise SystemExit(
+                    "Резервная копия остановлена: отсутствуют файлы, на которые ссылается БД: "
+                    + ", ".join(missing[:5])
+                )
         finally:
             target_connection.close()
             source_connection.close()
         if UPLOADS_PATH.exists():
             shutil.copytree(UPLOADS_PATH, stage / "uploads")
+        # Ensure the staged tree contains every media path represented in the
+        # consistent database snapshot.  This catches a race or a broken
+        # absolute storage path before an apparently valid archive is shown.
+        staged_connection = sqlite3.connect(stage / "app.db")
+        try:
+            staged_paths = []
+            for table in ("assets", "frames"):
+                staged_paths.extend(row[0] for row in staged_connection.execute(
+                    f"SELECT path FROM {table} WHERE path IS NOT NULL"
+                ).fetchall())
+            staged_missing = []
+            for path in staged_paths:
+                original = Path(path)
+                try:
+                    relative = original.resolve().relative_to(UPLOADS_PATH.resolve())
+                except ValueError:
+                    relative = Path(original.name)
+                if not (stage / "uploads" / relative).is_file():
+                    staged_missing.append(path)
+            if staged_missing:
+                raise SystemExit(
+                    "Резервная копия остановлена: файл не попал в архив: "
+                    + ", ".join(staged_missing[:5])
+                )
+        finally:
+            staged_connection.close()
         (stage / "manifest.json").write_text(json.dumps(make_manifest(stage), ensure_ascii=False, indent=2), encoding="utf-8")
         with tarfile.open(destination, "w:gz") as archive:
-            for path in sorted(stage.rglob("*")):
-                archive.add(path, arcname=str(path.relative_to(stage)))
+            archive_files(archive, stage)
+    retention_days = configured_retention_days()
+    if retention_days:
+        cutoff = datetime.now(timezone.utc).timestamp() - retention_days * 86400
+        for old_archive in BACKUPS_PATH.glob("backup-*.tar.gz"):
+            if old_archive.resolve() == destination.resolve():
+                continue
+            try:
+                if old_archive.stat().st_mtime < cutoff:
+                    old_archive.unlink()
+            except OSError:
+                # Retention is housekeeping; never invalidate a successful
+                # backup merely because an old archive is temporarily locked.
+                continue
     return destination
 
 
@@ -88,6 +159,9 @@ def verify(archive_path: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="ai-video-verify-") as temporary:
         target = Path(temporary)
         with tarfile.open(archive_path, "r:gz") as archive:
+            names = [member.name for member in archive.getmembers()]
+            if len(names) != len(set(names)):
+                raise SystemExit("Проверка не пройдена: архив содержит дублирующиеся записи.")
             extract_safe(archive, target)
         manifest_path = target / "manifest.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))

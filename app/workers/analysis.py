@@ -8,9 +8,10 @@ import sqlite3
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Optional
 
-from app.services.media import frame_sampling_interval
+from app.services.media import effective_segment_seconds, frame_sampling_interval
 
 
 @dataclass(frozen=True)
@@ -276,7 +277,8 @@ def process_asset(
         # keep them runnable, while all new jobs persist the effective config.
         if not isinstance(processing_settings, dict) or not processing_settings:
             processing_settings = model_config()
-        segment_seconds = max(1.0, float(processing_settings.get("segment_seconds", 30)))
+        configured_segment_seconds = max(1.0, float(processing_settings.get("segment_seconds", 30)))
+        segment_seconds = effective_segment_seconds(processing_settings)
         segment_count = max(1, math.ceil(float(asset["duration_sec"] or 0) / segment_seconds)) if media_type.startswith("video/") else 1
         visual_settings = dict(processing_settings)
         if media_type.startswith("video/"):
@@ -284,8 +286,14 @@ def process_asset(
             visual_settings["fps"] = round(1.0 / effective_frame_interval, 6)
             visual_settings["effective_frame_interval_seconds"] = effective_frame_interval
             visual_settings["effective_frame_fps"] = visual_settings["fps"]
+            visual_settings["effective_video_max_frames"] = max(
+                1, int(processing_settings.get("max_frames_per_segment", 24))
+            )
             processing_settings["effective_frame_interval_seconds"] = effective_frame_interval
             processing_settings["effective_frame_fps"] = visual_settings["fps"]
+            processing_settings["effective_video_max_frames"] = visual_settings["effective_video_max_frames"]
+            processing_settings["configured_segment_seconds"] = configured_segment_seconds
+            processing_settings["effective_segment_seconds"] = segment_seconds
         # validation, preprocessing, transcription, vision, audio, synthesis, indexing
         total_units = 6 + segment_count
         connection.execute("UPDATE analyses SET status = 'running', updated_at = ? WHERE id = ?", (timestamp, analysis_id))
@@ -304,6 +312,31 @@ def process_asset(
         except (TypeError, json.JSONDecodeError) as exc:
             snapshot_error = snapshot_error or "Снимок профиля задания повреждён."
             profile_categories = []
+        profile_context = ""
+        if profile:
+            profile_context_lines = []
+            for field, label, default in (
+                ("topics", "Темы профиля", []),
+                ("entities", "Сущности профиля", []),
+                ("term_dictionary", "Словарь терминов профиля", {}),
+            ):
+                raw_value = profile[field] if field in profile.keys() else None
+                if not raw_value:
+                    continue
+                try:
+                    value = json.loads(raw_value)
+                except (TypeError, json.JSONDecodeError):
+                    snapshot_error = snapshot_error or "Снимок профиля задания повреждён."
+                    continue
+                if value != default:
+                    profile_context_lines.append(
+                        f"{label}: {json.dumps(value, ensure_ascii=False)}"
+                    )
+            response_format = profile["response_format"] if "response_format" in profile.keys() else None
+            if response_format:
+                profile_context_lines.append(f"Формат ответа профиля: {response_format}")
+            if profile_context_lines:
+                profile_context = "\n".join(profile_context_lines)
 
     # The running status is committed before a potentially long model call.
     summary = f"Материал «{title}» принят. Модельный анализ пока не подключён."
@@ -316,6 +349,8 @@ def process_asset(
         "schema_version": 1,
         "parse_status": "unavailable",
         "summary": "",
+        "scene_type": "",
+        "segment_coverage": [],
         "observations": [],
         "events": [],
         "screen_text": [],
@@ -334,6 +369,28 @@ def process_asset(
             value["message"] = message
         stage_results[stage] = value
 
+    def terminal_units() -> tuple[int, int]:
+        """Keep the last visible progress when a job is cancelled or fails."""
+        with db() as progress_connection:
+            progress_row = progress_connection.execute(
+                "SELECT progress FROM jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+        try:
+            progress = json.loads(progress_row["progress"] or "{}") if progress_row else {}
+        except (TypeError, json.JSONDecodeError):
+            progress = {}
+        processed = progress.get("processed_units", 0)
+        total = progress.get("total_units", total_units)
+        try:
+            processed_value = max(0, int(processed))
+        except (TypeError, ValueError):
+            processed_value = 0
+        try:
+            total_value = max(processed_value, int(total))
+        except (TypeError, ValueError):
+            total_value = max(processed_value, total_units)
+        return processed_value, total_value
+
     try:
         if snapshot_error:
             raise RuntimeError(snapshot_error)
@@ -351,6 +408,19 @@ def process_asset(
             )
             if frame_count <= 0:
                 raise RuntimeError("Не удалось извлечь кадры из видео.")
+            with db() as frame_connection:
+                frame_rows = frame_connection.execute(
+                    "SELECT path, timestamp_sec FROM frames WHERE analysis_id = ? ORDER BY timestamp_sec ASC, id ASC",
+                    (analysis_id,),
+                ).fetchall()
+            # The visual adapter receives this manifest and sends the exact
+            # persisted images to MLX-VLM.  Keeping it out of the DB snapshot
+            # avoids storing machine-specific absolute paths in processing_config.
+            visual_settings["frame_manifest"] = [
+                {"path": str(row["path"]), "timestamp_sec": float(row["timestamp_sec"])}
+                for row in frame_rows
+                if row["path"] and Path(str(row["path"])).is_file()
+            ]
             mark_stage("preprocessing", "success", "frames_extracted", f"Сохранено кадров: {frame_count}.")
         else:
             mark_stage("preprocessing", "success", "image_ready")
@@ -360,6 +430,24 @@ def process_asset(
         if settings := processing_settings:
             if media_type.startswith("video/") and settings.get("enable_transcription", True):
                 if asset["has_audio"]:
+                    if profile and profile["term_dictionary"]:
+                        try:
+                            dictionary = json.loads(profile["term_dictionary"] or "{}")
+                        except (TypeError, json.JSONDecodeError):
+                            dictionary = {}
+                        terms: list[str] = []
+                        if isinstance(dictionary, dict):
+                            for key, values in dictionary.items():
+                                terms.append(str(key))
+                                if isinstance(values, list):
+                                    terms.extend(str(value) for value in values)
+                        terms = [term.strip() for term in terms if term.strip()]
+                        if terms:
+                            settings = dict(settings)
+                            settings["whisper_initial_prompt"] = (
+                                "Распознавай названия и термины точно. Возможные термины: "
+                                + ", ".join(dict.fromkeys(terms))
+                            )
                     transcript = _invoke_cancelable(
                         run_whisper_transcription,
                         video_path,
@@ -390,6 +478,7 @@ def process_asset(
                 job_id,
                 profile_instructions,
                 profile_categories,
+                profile_context=profile_context,
                 settings=visual_settings,
                 heartbeat=model_heartbeat,
                 cancel_check=lambda: check_cancellation(job_id),
@@ -420,6 +509,13 @@ def process_asset(
                     "interval_seconds": visual_settings["effective_frame_interval_seconds"],
                     "fps": visual_settings["effective_frame_fps"],
                     "max_frames_per_segment": int(settings.get("max_frames_per_segment", 24)),
+                    "model_video_max_frames": int(visual_settings.get("effective_video_max_frames", 24)),
+                    "input_mode": "persisted_frames" if visual_settings.get("frame_manifest") else "video_runtime_sampling",
+                    "persisted_frame_count": len(visual_settings.get("frame_manifest") or []),
+                    "scene_change_enabled": bool(settings.get("enable_scene_change_frames", True)),
+                    "scene_change_threshold": float(settings.get("scene_change_threshold", 0.30)),
+                    "configured_segment_seconds": float(processing_settings.get("configured_segment_seconds", segment_seconds)),
+                    "effective_segment_seconds": float(processing_settings.get("effective_segment_seconds", segment_seconds)),
                 }
             summary = parsed_visual_result["summary"] or visual_result
             for event in parsed_visual_result.get("events", []):
@@ -628,6 +724,7 @@ def process_asset(
         indexed = _invoke_cancelable(
             reindex_analysis,
             analysis_id,
+            settings=processing_settings,
             cancel_check=lambda: check_cancellation(job_id),
         )
         if not indexed and processing_settings.get("enable_embeddings"):
@@ -662,7 +759,13 @@ def process_asset(
         if structured_result.get("parse_status") != "invalid":
             structured_result["parse_status"] = "partial"
         structured_result["stage_results"] = stage_results
-        progress_json, finished_at = terminal_progress(job_id, processed_units=0, total_units=0, terminal_stage="cancelled")
+        processed_units, progress_total = terminal_units()
+        progress_json, finished_at = terminal_progress(
+            job_id,
+            processed_units=processed_units,
+            total_units=progress_total,
+            terminal_stage="cancelled",
+        )
         with db() as connection:
             connection.execute(
                 "UPDATE analyses SET status = 'cancelled', transcript = ?, summary = ?, structured_result = ?, audio_events = ?, warnings = ?, updated_at = ? WHERE id = ?",
@@ -681,7 +784,13 @@ def process_asset(
             warnings.append(error)
         structured_result["parse_status"] = "partial"
         structured_result["stage_results"] = stage_results
-        progress_json, finished_at = terminal_progress(job_id, processed_units=0, total_units=0, terminal_stage="failed")
+        processed_units, progress_total = terminal_units()
+        progress_json, finished_at = terminal_progress(
+            job_id,
+            processed_units=processed_units,
+            total_units=progress_total,
+            terminal_stage="failed",
+        )
         with db() as connection:
             connection.execute(
                 "UPDATE analyses SET status = 'failed', transcript = ?, summary = ?, structured_result = ?, audio_events = ?, warnings = ?, updated_at = ? WHERE id = ?",

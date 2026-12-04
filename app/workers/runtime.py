@@ -199,8 +199,13 @@ def run_worker_loop(
 ) -> bool:
     """Process one queued job at a time while owning the process lease."""
     owner_id = str(uuid.uuid4())
-    if not _acquire_worker_lease(db_factory, owner_id, now_factory()):
-        return False
+    # A previous API process can still own a fresh lease for a few seconds
+    # while it is shutting down.  Giving up here leaves the replacement
+    # process permanently in ``worker: starting`` until somebody restarts it
+    # again.  Wait for the lease instead; the stale-lease timeout lets us
+    # recover automatically when the previous process died.
+    while not _acquire_worker_lease(db_factory, owner_id, now_factory()):
+        sleep_fn(1)
     heartbeat_stop = threading.Event()
 
     def heartbeat_loop() -> None:

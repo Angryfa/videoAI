@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import sqlite3
 import subprocess
+import shutil
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -21,15 +23,29 @@ DbFactory = Callable[[], sqlite3.Connection]
 Clock = Callable[[], str]
 
 
-def frame_sampling_interval(settings: Optional[dict[str, Any]] = None) -> float:
-    """Return the effective interval shared by stored frames and Qwen."""
+def configured_frame_interval(settings: Optional[dict[str, Any]] = None) -> float:
+    """Return the configured interval without silently dropping frames."""
     settings = settings or {}
-    base_interval = max(0.1, float(settings.get("frame_interval_seconds", 2.0)))
-    segment_seconds = max(1.0, float(settings.get("segment_seconds", 30)))
+    return max(0.1, float(settings.get("frame_interval_seconds", 2.0)))
+
+
+def effective_segment_seconds(settings: Optional[dict[str, Any]] = None) -> float:
+    """Split long fragments when the configured frame budget would be exceeded.
+
+    The specification requires shorter visual fragments rather than silently
+    widening the sampling interval.  A 30-second segment sampled every 0.5 s
+    with a 24-frame budget therefore becomes a 12-second segment.
+    """
+    settings = settings or {}
+    configured = max(1.0, float(settings.get("segment_seconds", 30)))
+    interval = configured_frame_interval(settings)
     max_per_segment = max(1, int(settings.get("max_frames_per_segment", 24)))
-    # Widen the interval when necessary so extraction never silently drops
-    # frames that the visual model was supposed to receive.
-    return max(base_interval, segment_seconds / max_per_segment)
+    return min(configured, interval * max_per_segment)
+
+
+def frame_sampling_interval(settings: Optional[dict[str, Any]] = None) -> float:
+    """Return the configured interval shared by stored frames and Qwen."""
+    return configured_frame_interval(settings)
 
 
 class MediaValidationError(ValueError):
@@ -45,8 +61,11 @@ def safe_name(name: str) -> str:
     return cleaned or "upload"
 
 
-def inspect_media(path: Path, media_type: str) -> dict[str, Any]:
+def inspect_media(path: Path, media_type: str, limits: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Read media metadata and enforce the input limits from the specification."""
+    limits = limits or {}
+    max_video_duration = max(1.0, float(limits.get("max_video_duration_seconds", 20 * 60)))
+    max_image_pixels = max(1, int(limits.get("max_image_pixels", MAX_IMAGE_PIXELS)))
     command = ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)]
     try:
         result = run_process(command, timeout=30)
@@ -68,9 +87,17 @@ def inspect_media(path: Path, media_type: str) -> dict[str, Any]:
     if media_type in IMAGE_TYPES and not video:
         raise MediaValidationError(422, "В файле не найдена графическая дорожка.")
     duration_value = (video or {}).get("duration") or metadata.get("format", {}).get("duration")
-    duration = float(duration_value) if duration_value else None
-    width = int(video["width"]) if video and video.get("width") else None
-    height = int(video["height"]) if video and video.get("height") else None
+    try:
+        duration = float(duration_value) if duration_value else None
+    except (TypeError, ValueError) as exc:
+        raise MediaValidationError(422, "Метаданные медиа содержат некорректную длительность.") from exc
+    if duration is not None and (not math.isfinite(duration) or duration < 0):
+        raise MediaValidationError(422, "Метаданные медиа содержат некорректную длительность.")
+    try:
+        width = int(video["width"]) if video and video.get("width") else None
+        height = int(video["height"]) if video and video.get("height") else None
+    except (TypeError, ValueError) as exc:
+        raise MediaValidationError(422, "Метаданные медиа содержат некорректные размеры.") from exc
     codec = video.get("codec_name") if video else None
     audio_codec = audio.get("codec_name") if audio else None
     warnings: list[str] = []
@@ -80,8 +107,8 @@ def inspect_media(path: Path, media_type: str) -> dict[str, Any]:
             raise MediaValidationError(422, f"Ожидался контейнер MP4/MOV, обнаружен: {format_name or 'неизвестно'}.")
         if duration is None or duration <= 0 or not width or not height:
             raise MediaValidationError(422, "У видео отсутствуют обязательные метаданные длительности или размера.")
-        if duration is not None and duration > 20 * 60:
-            raise MediaValidationError(422, "Длительность видео не должна превышать 20 минут.")
+        if duration is not None and duration > max_video_duration:
+            raise MediaValidationError(422, f"Длительность видео не должна превышать {max_video_duration:g} секунд.")
         if width and height and (max(width, height) > 1920 or min(width, height) > 1080):
             raise MediaValidationError(422, "Разрешение видео не должно превышать 1920×1080 (или 1080×1920 для вертикального видео).")
         if codec != "h264":
@@ -96,8 +123,8 @@ def inspect_media(path: Path, media_type: str) -> dict[str, Any]:
             raise MediaValidationError(422, f"Ожидалось изображение {media_type}, обнаружен кодек: {codec or 'неизвестно'}.")
         if not width or not height:
             raise MediaValidationError(422, "У изображения отсутствуют обязательные размеры.")
-        if width * height > MAX_IMAGE_PIXELS:
-            raise MediaValidationError(422, "Разрешение изображения не должно превышать 20 мегапикселей.")
+        if width * height > max_image_pixels:
+            raise MediaValidationError(422, f"Разрешение изображения не должно превышать {max_image_pixels:,} пикселей.")
     return {
         "duration_sec": duration,
         "width": width,
@@ -119,48 +146,102 @@ def extract_analysis_frames(
     now_factory: Clock,
     cancel_check: Optional[Callable[[], None]] = None,
 ) -> int:
-    """Persist one normalized JPEG frame every configured interval."""
+    """Persist a deterministic timeline sample plus optional scene changes.
+
+    Uniform frames are always present.  Scene-change frames are collected in a
+    second FFmpeg pass with ``showinfo`` so their real PTS is retained rather
+    than inferred from an output-file index.  Both streams are merged under
+    the per-segment frame budget before stable frame IDs are written.
+    """
     frame_dir = uploads_dir / "frames" / analysis_id
     frame_dir.mkdir(parents=True, exist_ok=True)
     for old_frame in frame_dir.glob("frame_*.jpg"):
         old_frame.unlink(missing_ok=True)
-    pattern = str(frame_dir / "frame_%06d.jpg")
     settings = settings or {}
     interval = frame_sampling_interval(settings)
-    command = [
-        "ffmpeg",
-        "-y",
-        "-i",
-        video_path,
-        "-vf",
+    uniform_dir = frame_dir / ".uniform"
+    scene_dir = frame_dir / ".scene"
+    for temporary_dir in (uniform_dir, scene_dir):
+        if temporary_dir.exists():
+            shutil.rmtree(temporary_dir, ignore_errors=True)
+        temporary_dir.mkdir(parents=True, exist_ok=True)
+    uniform_pattern = str(uniform_dir / "uniform_%06d.jpg")
+    uniform_command = [
+        "ffmpeg", "-y", "-i", video_path, "-vf",
         f"fps=1/{interval:g},scale=1024:1024:force_original_aspect_ratio=decrease",
-        "-q:v",
-        "3",
-        pattern,
+        "-q:v", "3", uniform_pattern,
     ]
     try:
-        result = run_process(command, timeout=300, cancel_check=cancel_check)
+        result = run_process(uniform_command, timeout=300, cancel_check=cancel_check)
     except (OSError, subprocess.TimeoutExpired):
+        shutil.rmtree(uniform_dir, ignore_errors=True)
+        shutil.rmtree(scene_dir, ignore_errors=True)
         return 0
     if result.returncode != 0:
+        shutil.rmtree(uniform_dir, ignore_errors=True)
+        shutil.rmtree(scene_dir, ignore_errors=True)
         return 0
-    frame_files = sorted(frame_dir.glob("frame_*.jpg"))
-    segment_seconds = max(interval, float(settings.get("segment_seconds", 30)))
-    max_per_segment = max(1, int(settings.get("max_frames_per_segment", 24)))
-    selected_frames: list[tuple[Path, float]] = []
-    segment_counts: dict[int, int] = {}
-    for frame_path in frame_files:
+    candidates: list[tuple[Path, float, str]] = []
+    uniform_files = sorted(uniform_dir.glob("uniform_*.jpg"))
+    for frame_path in uniform_files:
         try:
             frame_number = int(frame_path.stem.rsplit("_", 1)[-1]) - 1
         except ValueError:
-            frame_number = len(selected_frames)
-        timestamp_sec = max(0.0, frame_number * interval)
+            frame_number = len(candidates)
+        candidates.append((frame_path, max(0.0, frame_number * interval), "uniform"))
+
+    if settings.get("enable_scene_change_frames", True):
+        threshold = max(0.0, min(1.0, float(settings.get("scene_change_threshold", 0.30))))
+        scene_pattern = str(scene_dir / "scene_%06d.jpg")
+        # showinfo writes the selected frame PTS to stderr.  Escape the comma
+        # because this command is passed directly to subprocess, not a shell.
+        scene_filter = (
+            f"select=gt(scene\\,{threshold:g}),showinfo,"
+            "scale=1024:1024:force_original_aspect_ratio=decrease"
+        )
+        try:
+            scene_result = run_process(
+                ["ffmpeg", "-y", "-i", video_path, "-vf", scene_filter,
+                 "-fps_mode", "vfr", "-q:v", "3", scene_pattern],
+                timeout=300,
+                cancel_check=cancel_check,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            scene_result = None
+        if scene_result is not None and scene_result.returncode == 0:
+            pts_values = [
+                float(match.group(1))
+                for match in re.finditer(r"pts_time:([0-9]+(?:\.[0-9]+)?)", scene_result.stderr or "")
+            ]
+            scene_files = sorted(scene_dir.glob("scene_*.jpg"))
+            for index, frame_path in enumerate(scene_files):
+                # If FFmpeg did not expose a PTS, do not invent one.  The
+                # uniform sample remains available and auditable.
+                if index >= len(pts_values):
+                    break
+                timestamp_sec = max(0.0, pts_values[index])
+                if any(abs(timestamp_sec - existing[1]) < max(0.1, interval * 0.25) for existing in candidates):
+                    continue
+                candidates.append((frame_path, timestamp_sec, "scene_change"))
+
+    segment_seconds = max(interval, effective_segment_seconds(settings))
+    max_per_segment = max(1, int(settings.get("max_frames_per_segment", 24)))
+    selected_frames: list[tuple[Path, float]] = []
+    segment_counts: dict[int, int] = {}
+    # Uniform samples win ties; scene changes fill remaining budget slots.
+    candidates.sort(key=lambda item: (item[1], 0 if item[2] == "uniform" else 1))
+    for frame_path, timestamp_sec, _kind in candidates:
         segment_index = int(timestamp_sec // segment_seconds)
         if segment_counts.get(segment_index, 0) >= max_per_segment:
-            frame_path.unlink(missing_ok=True)
             continue
         segment_counts[segment_index] = segment_counts.get(segment_index, 0) + 1
         selected_frames.append((frame_path, timestamp_sec))
+    for index, (source_path, timestamp_sec) in enumerate(selected_frames, start=1):
+        target_path = frame_dir / f"frame_{index:06d}.jpg"
+        shutil.copy2(source_path, target_path)
+        selected_frames[index - 1] = (target_path, timestamp_sec)
+    shutil.rmtree(uniform_dir, ignore_errors=True)
+    shutil.rmtree(scene_dir, ignore_errors=True)
     timestamp = now_factory()
     with db_factory() as connection:
         # Reuse the slot's existing identifier on a retry.  Events refer to
@@ -269,6 +350,7 @@ def normalize_audio_events(events: Optional[list[dict[str, Any]]], settings: dic
             "category": category,
             "label": label,
             "score": round(score, 4),
+            "threshold": round(threshold, 4),
             "start_sec": round(start, 2),
             "end_sec": round(end, 2),
         })
@@ -284,5 +366,7 @@ __all__ = [
     "normalize_audio_events",
     "parse_visual_events",
     "safe_name",
+    "configured_frame_interval",
+    "effective_segment_seconds",
     "frame_sampling_interval",
 ]

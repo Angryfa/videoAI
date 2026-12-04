@@ -31,9 +31,25 @@ def _invoke_cancelable(function: Callable[..., Any], *args: Any, cancel_check: C
     try:
         return function(*args, cancel_check=cancel_check, **kwargs)
     except TypeError as exc:
-        if "cancel_check" not in str(exc):
+        message = str(exc)
+        if "cancel_check" not in message and "processing_settings" not in message and "settings" not in message:
             raise
-        return function(*args, **kwargs)
+        if "cancel_check" in message:
+            # Keep the immutable settings snapshot when the adapter supports
+            # it but predates cancellation callbacks. Older adapters may also
+            # predate the settings snapshot, so remove that keyword only when
+            # the compatibility retry reports it explicitly.
+            try:
+                return function(*args, **kwargs)
+            except TypeError as retry_exc:
+                if "settings" not in str(retry_exc) and "processing_settings" not in str(retry_exc):
+                    raise
+                kwargs.pop("processing_settings", None)
+                kwargs.pop("settings", None)
+                return function(*args, **kwargs)
+        kwargs.pop("processing_settings", None)
+        kwargs.pop("settings", None)
+        return function(*args, cancel_check=cancel_check, **kwargs)
 
 
 def process_question(
@@ -62,10 +78,23 @@ def process_question(
                 question_row = connection.execute("SELECT conversation_id FROM questions WHERE id = ?", (question_id,)).fetchone()
             if question_row and question_row["conversation_id"]:
                 payload = payload.model_copy(update={"conversation_id": question_row["conversation_id"]})
+        processing_settings: dict[str, Any] | None = None
+        with db() as connection:
+            settings_row = connection.execute(
+                "SELECT processing_config FROM questions WHERE id = ?", (question_id,)
+            ).fetchone()
+        if settings_row and settings_row["processing_config"]:
+            try:
+                decoded_settings = json.loads(settings_row["processing_config"])
+                if isinstance(decoded_settings, dict):
+                    processing_settings = decoded_settings
+            except (TypeError, json.JSONDecodeError):
+                raise ValueError("Снимок конфигурации модели для вопроса повреждён.")
         _invoke_cancelable(
             dependencies.complete_question,
             payload,
             question_id=question_id,
+            processing_settings=processing_settings,
             cancel_check=lambda: dependencies.check_cancellation(job_id),
         )
         dependencies.check_cancellation(job_id)
@@ -114,6 +143,9 @@ def process_index_update(
         payload = json.loads(payload_json or "{}")
         target_type = str(payload.get("target_type", ""))
         target_id = str(payload.get("target_id", ""))
+        processing_settings = payload.get("processing_config")
+        if not isinstance(processing_settings, dict):
+            processing_settings = None
         if target_type not in {"analysis", "knowledge"} or not target_id:
             raise ValueError("Некорректная цель задания индексации.")
         with db() as connection:
@@ -125,9 +157,10 @@ def process_index_update(
             indexed = _invoke_cancelable(
                 dependencies.reindex_analysis,
                 target_id,
+                settings=processing_settings,
                 cancel_check=lambda: dependencies.check_cancellation(job_id),
             )
-            if not indexed and dependencies.model_config().get("enable_embeddings"):
+            if not indexed and (processing_settings or dependencies.model_config()).get("enable_embeddings"):
                 raise RuntimeError("Индексация анализа не выполнена: embedding-модель недоступна.")
         else:
             with db() as connection:
@@ -139,9 +172,10 @@ def process_index_update(
                     dependencies.store_knowledge_embedding,
                     target_id,
                     row["text"],
+                    settings=processing_settings,
                     cancel_check=lambda: dependencies.check_cancellation(job_id),
                 )
-                if not indexed and dependencies.model_config().get("enable_embeddings"):
+                if not indexed and (processing_settings or dependencies.model_config()).get("enable_embeddings"):
                     raise RuntimeError("Индексация знания не выполнена: embedding-модель недоступна.")
             else:
                 with db() as connection:

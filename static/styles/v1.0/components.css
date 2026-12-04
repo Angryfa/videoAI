@@ -192,6 +192,15 @@ body.design-v1-0 .conversation-item::after { content: '›'; position: absolute;
 body.design-v1-0 .conversation-item strong { display: -webkit-box; max-width: 100%; overflow: hidden; color: #17181c; font-size: 14px; font-weight: 500; line-height: 1.4; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 body.design-v1-0 .conversation-item small { color: var(--color-graphite); font-size: 12px; line-height: 1.35; }
 body.design-v1-0 .conversation-item:hover, body.design-v1-0 .conversation-item:focus-visible, body.design-v1-0 .conversation-item:active { border-color: #000; background: #fafafa; box-shadow: none; outline: none; transform: none !important; }
+body.design-v1-0 .conversation-transcript { display: grid; gap: 14px; margin-top: 20px; }
+body.design-v1-0 .conversation-message { padding: 16px 18px; border: 1px solid var(--color-hairline); border-radius: 6px; background: #fff; }
+body.design-v1-0 .conversation-message-question { display: flex; justify-content: space-between; gap: 12px; color: var(--color-graphite); font-size: 12px; font-weight: 500; }
+body.design-v1-0 .conversation-message-question time { font-weight: 400; }
+body.design-v1-0 .conversation-question-text { margin: 8px 0 14px; white-space: pre-wrap; color: #17181c; font-weight: 500; }
+body.design-v1-0 .conversation-message-answer { padding-top: 12px; border-top: 1px solid var(--color-hairline); }
+body.design-v1-0 .conversation-message-answer > strong { display: block; margin-bottom: 7px; color: var(--color-graphite); font-size: 12px; font-weight: 500; }
+body.design-v1-0 .conversation-pagination { display: flex; align-items: center; justify-content: center; gap: 12px; margin-top: 14px; }
+body.design-v1-0 .conversation-pagination span { min-width: 90px; color: var(--color-graphite); text-align: center; font-size: 12px; }
 body.design-v1-0 .profiles-split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
 body.design-v1-0 .profiles-panel { display: flex; flex-direction: column; gap: 10px; padding: 18px; border: 1px solid var(--color-hairline); border-radius: 6px; background: #fff; }
 body.design-v1-0 .profiles-panel h3 { margin: 0 0 4px; }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -10,6 +11,32 @@ from typing import Any, Callable, Optional
 from app.services.processes import run_process
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def _expected_dimension(settings: dict[str, Any]) -> int:
+    """Return the configured embedding contract, defaulting to Qwen's 1024."""
+    try:
+        value = int(settings.get("embedding_dimension", 1024))
+    except (TypeError, ValueError):
+        value = 1024
+    return value if value > 0 else 1024
+
+
+def _normalize_vectors(value: Any, expected_dimension: int) -> Optional[list[list[float]]]:
+    if not isinstance(value, list):
+        return None
+    normalized: list[list[float]] = []
+    for vector in value:
+        if not isinstance(vector, list) or len(vector) != expected_dimension:
+            return None
+        try:
+            converted = [float(item) for item in vector]
+        except (TypeError, ValueError):
+            return None
+        if not all(math.isfinite(item) for item in converted):
+            return None
+        normalized.append(converted)
+    return normalized
 
 
 def run_qwen_embeddings(
@@ -37,10 +64,10 @@ def run_qwen_embeddings(
             print(f"Qwen Embedding завершился с ошибкой: {result.stderr[-1200:]}", flush=True); return None
         lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
         if not lines: return None
-        vectors = json.loads(lines[-1])
-        if not isinstance(vectors, list) or len(vectors) != len(texts):
+        vectors = _normalize_vectors(json.loads(lines[-1]), _expected_dimension(settings))
+        if vectors is None or len(vectors) != len(texts):
             return None
-        return [[float(value) for value in vector] for vector in vectors]
+        return vectors
     except (OSError, subprocess.TimeoutExpired, ValueError, IndexError, json.JSONDecodeError) as exc:
         print(f"Qwen Embedding не запустился: {exc}", flush=True); return None
 

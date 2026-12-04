@@ -1,0 +1,7 @@
+# Apple Silicon visual, speech and embedding runtimes used by config/model.json.
+# Keep these versions aligned with the adapter contract; model weights are
+# downloaded separately into the local Hugging Face cache.
+mlx-vlm==0.8.1
+mlx-audio==0.6.8
+transformers==5.24.0
+huggingface-hub==2.4.0
