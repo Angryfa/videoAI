@@ -235,12 +235,18 @@ def upgrade_schema(connection: sqlite3.Connection, save_result_revision: SaveRes
         columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})").fetchall()}
         if "revision" not in columns:
             connection.execute(f"ALTER TABLE {table} ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
+        if table == "segments" and "source_segment_id" not in columns:
+            # Quote evidence points to the exact Whisper segment that
+            # supplied its interval. Existing transcript rows remain NULL;
+            # new quote rows are populated by the worker.
+            connection.execute("ALTER TABLE segments ADD COLUMN source_segment_id TEXT")
 
     job_columns = {row[1] for row in connection.execute("PRAGMA table_info(jobs)").fetchall()}
     job_migrations = {
         "question_id": "ALTER TABLE jobs ADD COLUMN question_id TEXT",
         "payload_json": "ALTER TABLE jobs ADD COLUMN payload_json TEXT NOT NULL DEFAULT '{}'",
         "dedupe_key": "ALTER TABLE jobs ADD COLUMN dedupe_key TEXT",
+        "worker_id": "ALTER TABLE jobs ADD COLUMN worker_id TEXT",
         "cancel_requested": "ALTER TABLE jobs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0",
     }
     for column, statement in job_migrations.items():

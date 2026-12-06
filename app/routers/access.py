@@ -9,6 +9,7 @@ import subprocess
 import sys
 import sqlite3
 import uuid
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -18,8 +19,14 @@ from typing import Any, Optional
 from fastapi import APIRouter, Header, HTTPException, Response
 from fastapi.responses import FileResponse
 
-from app.schemas import AccessUpdate, LoginCreate, UserCreate, UUIDString
+from app.schemas import AccessUpdate, AdminLogsResponse, LoginCreate, PasswordChange, PasswordChangeResponse, UserCreate, UUIDString
 from app.services.processes import run_process
+from app.logging_config import read_log_entries
+from app.logging_config import log_event
+from app.security.auth import is_weak_password
+
+
+LOGGER = logging.getLogger("ai_video.access_api")
 
 
 @dataclass(frozen=True)
@@ -35,6 +42,7 @@ class AccessRouterDependencies:
     require_admin: Callable[[Optional[str]], dict[str, Any]]
     data_dir: Path
     project_root: Path
+    log_file: Optional[Path] = None
 
 
 def build_access_router(dependencies: AccessRouterDependencies) -> APIRouter:
@@ -70,8 +78,10 @@ def build_access_router(dependencies: AccessRouterDependencies) -> APIRouter:
         with db() as connection:
             user = connection.execute("SELECT * FROM users WHERE username = ?", (payload.username,)).fetchone()
             if not user or not dependencies.password_matches(payload.password, user["password_hash"]):
+                log_event(LOGGER, "authentication_failed", "Неудачная попытка входа.", level=logging.WARNING, username=payload.username)
                 raise HTTPException(401, "Неверное имя пользователя или пароль.")
             if not user["access_enabled"]:
+                log_event(LOGGER, "authentication_denied", "Вход запрещён: доступ пользователя отключён.", level=logging.WARNING, user_id=user["id"], username=user["username"])
                 raise HTTPException(403, "Доступ пользователя отключён администратором.")
             raw_token = secrets.token_urlsafe(32)
             timestamp = now()
@@ -79,6 +89,7 @@ def build_access_router(dependencies: AccessRouterDependencies) -> APIRouter:
                 "INSERT INTO api_tokens VALUES (?, ?, ?, ?, ?, NULL)",
                 (str(uuid.uuid4()), user["id"], hashlib.sha256(raw_token.encode()).hexdigest(), raw_token[:8], timestamp),
             )
+        log_event(LOGGER, "token_issued", "Выдан новый API-токен.", user_id=user["id"], username=user["username"], role=user["role"])
         return {"access_token": raw_token, "token_type": "bearer", "username": user["username"], "role": user["role"], "access_enabled": bool(user["access_enabled"])}
 
     @router.get("/api/v1/auth/me", tags=["Авторизация"], summary="Проверить API-токен")
@@ -95,6 +106,38 @@ def build_access_router(dependencies: AccessRouterDependencies) -> APIRouter:
                 (now(), hashlib.sha256(raw_token.encode()).hexdigest()),
             )
         return {"status": "revoked"}
+
+    @router.post(
+        "/api/v1/auth/password",
+        tags=["Авторизация"],
+        summary="Сменить пароль текущего пользователя",
+        description="Проверяет текущий пароль, сохраняет новый и отзывает остальные токены пользователя.",
+    )
+    def change_password(payload: PasswordChange, authorization: Optional[str] = Header(None)) -> PasswordChangeResponse:
+        user = dependencies.current_user(authorization)
+        with db() as connection:
+            credential_row = connection.execute(
+                "SELECT password_hash FROM users WHERE id = ?", (user["id"],)
+            ).fetchone()
+        if not credential_row or not dependencies.password_matches(payload.current_password, credential_row["password_hash"]):
+            raise HTTPException(401, "Текущий пароль указан неверно.")
+        if is_weak_password(payload.new_password):
+            raise HTTPException(422, "Новый пароль слишком легко угадать.")
+        raw_token = authorization.split(" ", 1)[1].strip() if authorization else ""
+        current_hash = hashlib.sha256(raw_token.encode()).hexdigest()
+        timestamp = now()
+        with db() as connection:
+            connection.execute(
+                "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
+                (dependencies.password_hash(payload.new_password), timestamp, user["id"]),
+            )
+            # Keep the caller's token usable for the response, but invalidate
+            # every older token so password rotation really closes sessions.
+            connection.execute(
+                "UPDATE api_tokens SET revoked_at = ? WHERE user_id = ? AND token_hash <> ? AND revoked_at IS NULL",
+                (timestamp, user["id"], current_hash),
+            )
+        return PasswordChangeResponse(status="password_changed")
 
     @router.get("/api/v1/admin/users", tags=["Администрирование"], summary="Список пользователей для администратора")
     def admin_users(limit: int = 20, cursor: Optional[str] = None, authorization: Optional[str] = Header(None)) -> dict[str, Any]:
@@ -117,6 +160,27 @@ def build_access_router(dependencies: AccessRouterDependencies) -> APIRouter:
         items = [row_dict(row) for row in rows[:limit]]
         next_cursor = dependencies.encode_cursor(items[-1]["created_at"], items[-1]["id"]) if has_next and items else None
         return {"items": items, "next_cursor": next_cursor}
+
+    @router.get(
+        "/api/v1/admin/logs",
+        tags=["Администрирование"],
+        summary="Прочитать эксплуатационный журнал",
+        description="Возвращает последние структурированные события запуска, worker-цикла и заданий. Секреты в журнал не записываются.",
+        response_model=AdminLogsResponse,
+    )
+    def admin_logs(
+        limit: int = 200,
+        level: Optional[str] = None,
+        event: Optional[str] = None,
+        authorization: Optional[str] = Header(None),
+    ) -> dict[str, Any]:
+        dependencies.require_admin(authorization)
+        if not 1 <= limit <= 1_000:
+            raise HTTPException(422, "Параметр limit должен быть от 1 до 1000.")
+        if level and level.upper() not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+            raise HTTPException(422, "Параметр level должен быть DEBUG, INFO, WARNING, ERROR или CRITICAL.")
+        path = dependencies.log_file or (dependencies.data_dir / "logs" / "application.jsonl")
+        return {"items": read_log_entries(path, limit=limit, level=level, event=event), "log_file": str(path.name)}
 
     @router.get("/api/v1/admin/tokens", tags=["Администрирование"], summary="Список токенов для администратора")
     def admin_tokens(limit: int = 20, cursor: Optional[str] = None, authorization: Optional[str] = Header(None)) -> dict[str, Any]:
@@ -179,6 +243,7 @@ def build_access_router(dependencies: AccessRouterDependencies) -> APIRouter:
                 "INSERT INTO api_tokens VALUES (?, ?, ?, ?, ?, NULL)",
                 (token_id, user_id, hashlib.sha256(raw_token.encode()).hexdigest(), raw_token[:8], timestamp),
             )
+        log_event(LOGGER, "admin_token_issued", "Администратор выдал токен пользователю.", user_id=user_id, token_id=token_id)
         return {"id": token_id, "user_id": user_id, "username": user["username"], "role": user["role"], "access_enabled": bool(user["access_enabled"]), "access_token": raw_token, "token_type": "bearer", "created_at": timestamp}
 
     @router.patch("/api/v1/admin/tokens/{token_id}/revoke", tags=["Администрирование"], summary="Запретить токен")
@@ -200,6 +265,7 @@ def build_access_router(dependencies: AccessRouterDependencies) -> APIRouter:
             cursor = connection.execute("UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", (now(), token_id))
             if cursor.rowcount == 0:
                 raise HTTPException(404, "Активный токен не найден.")
+        log_event(LOGGER, "admin_token_revoked", "Администратор отозвал токен.", token_id=token_id)
         return {"status": "revoked"}
 
     @router.delete("/api/v1/admin/tokens/{token_id}", status_code=204, tags=["Администрирование"], summary="Удалить токен")
@@ -221,6 +287,7 @@ def build_access_router(dependencies: AccessRouterDependencies) -> APIRouter:
             cursor = connection.execute("DELETE FROM api_tokens WHERE id = ?", (token_id,))
             if cursor.rowcount == 0:
                 raise HTTPException(404, "Токен не найден.")
+        log_event(LOGGER, "admin_token_deleted", "Администратор удалил токен.", token_id=token_id)
         return Response(status_code=204)
 
     @router.post("/api/v1/admin/backup", tags=["Администрирование"], summary="Создать и проверить резервную копию")

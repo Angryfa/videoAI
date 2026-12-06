@@ -8,12 +8,12 @@
   <link rel="stylesheet" href="/static/styles/default/layout.css?v=3">
   <link rel="stylesheet" href="/static/styles/default/forms.css?v=3">
   <link rel="stylesheet" href="/static/styles/default/buttons.css?v=3">
-  <link rel="stylesheet" href="/static/styles/default/components.css?v=27">
+  <link rel="stylesheet" href="/static/styles/default/components.css?v=28">
   <link rel="stylesheet" href="/static/styles/v1.0/typography.css?v=3">
   <link rel="stylesheet" href="/static/styles/v1.0/layout.css?v=7">
   <link rel="stylesheet" href="/static/styles/v1.0/forms.css?v=10">
   <link rel="stylesheet" href="/static/styles/v1.0/buttons.css?v=10">
-  <link rel="stylesheet" href="/static/styles/v1.0/components.css?v=34">
+  <link rel="stylesheet" href="/static/styles/v1.0/components.css?v=35">
 </head>
 <body class="design-default">
   <button class="sidebar-toggle" onclick="toggleSidebar()" aria-label="Открыть меню">
@@ -131,11 +131,18 @@
       <label class="question-setting" for="questionMode"><span>Режим ответа</span><select id="questionMode"><option value="knowledge" selected>По сохранённым материалам</option><option value="general">Общий ответ модели</option></select></label>
       <label class="question-setting" for="questionProfile"><span>Профиль анализа</span><select id="questionProfile"><option value="">Профиль по умолчанию</option></select></label>
       <label class="question-setting" for="questionStreamer"><span>Область материалов</span><select id="questionStreamer"><option value="">Все стримеры</option></select></label>
+      <div class="question-setting question-assets-setting">
+        <label for="questionAssets"><span>Видео для вопроса <small>(необязательно)</small></span></label>
+        <select id="questionAssets" multiple size="3"><option disabled>Загрузка видео…</option></select>
+        <small class="question-setting-help">Если ничего не выбрано, используется вся доступная область. Видео и изображения нельзя выбирать одновременно.</small>
+      </div>
       <div class="question-setting question-images-setting">
         <label for="questionImages"><span>Изображения для вопроса <small>(необязательно)</small></span></label>
         <select id="questionImages" multiple size="3"><option disabled>Загрузка изображений…</option></select>
-        <small class="question-setting-help">Можно выбрать несколько изображений, удерживая ⌘ или Ctrl.</small>
+        <small class="question-setting-help">Можно выбрать несколько изображений, удерживая ⌘ или Ctrl. При выборе изображений видео отключаются.</small>
       </div>
+      <label class="question-setting" for="questionRecordedFrom"><span>Записи начиная с <small>(необязательно)</small></span><input id="questionRecordedFrom" type="datetime-local"></label>
+      <label class="question-setting" for="questionRecordedTo"><span>Записи до <small>(необязательно)</small></span><input id="questionRecordedTo" type="datetime-local"></label>
     </div>
     <div class="question-composer">
       <input id="question" placeholder="Что известно из загруженных материалов?">
@@ -761,15 +768,58 @@
       const coverageHtml = body.coverage || body.insufficient_evidence || questionWarnings.length
         ? `<div class="answer-quality"><span>${escapeHtml(coverageLabels[body.coverage] || 'Охват источников не определён')}</span>${body.insufficient_evidence ? '<span class="error">Недостаточно подтверждающих данных</span>' : ''}${questionWarnings.length ? `<p>${escapeHtml(questionWarnings.join(' '))}</p>` : ''}</div>`
         : '';
-      const sourceHtml = sources.length
-        ? `<div class="answer-sources"><strong>Источники</strong>${sources.map(source => {
-            const time = source.start_sec !== null && source.start_sec !== undefined
-              ? ` · ${formatSourceTime(source.start_sec)}${source.end_sec !== null && source.end_sec !== undefined ? `–${formatSourceTime(source.end_sec)}` : ''}` : '';
-            const target = source.analysis_id && !source.deleted ? ` onclick="openSource('${escapeHtml(source.analysis_id)}','${escapeHtml(source.kind || '')}',${source.start_sec ?? 'null'},${source.end_sec ?? 'null'})"` : '';
-            const deleted = source.deleted ? ' · источник недоступен' : '';
-            return `<div class="answer-source${source.analysis_id && !source.deleted ? ' answer-source-clickable' : ''}"${target} role="${source.analysis_id && !source.deleted ? 'button' : 'article'}"><span class="source-badge">${escapeHtml(source.id || '')}</span><span>${escapeHtml(source.title || source.kind || 'Источник')}${escapeHtml(time)}${source.excerpt ? ` — ${escapeHtml(source.excerpt)}` : ''}${escapeHtml(deleted)}</span></div>`;
-          }).join('')}</div>` : '';
+      const sourceHtml = renderSourcesHtml(sources);
       answer.innerHTML = `${coverageHtml}<div class="answer-text">${text}</div>${sourceHtml}`;
+    }
+    function sourceKindLabel(kind) {
+      return ({transcript: 'Речь', quote: 'Цитата', speech: 'Речь', visual: 'Визуальное наблюдение', audio_event: 'Звуковое событие', analysis_correction: 'Исправленный результат', knowledge: 'Знание'})[kind] || 'Источник';
+    }
+    function activateSource(event, analysisId, kind, startSec, endSec) {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        openSource(analysisId, kind, startSec, endSec);
+      }
+    }
+    function renderSourcesHtml(sources, emptyLabel = '') {
+      if (!sources.length) return emptyLabel ? `<div class="answer-sources answer-sources-empty"><strong>Источники</strong><span>${escapeHtml(emptyLabel)}</span></div>` : '';
+      return `<div class="answer-sources"><strong>Источники (${sources.length})</strong>${sources.map(source => {
+          const time = source.start_sec !== null && source.start_sec !== undefined
+            ? ` · ${formatSourceTime(source.start_sec)}${source.end_sec !== null && source.end_sec !== undefined ? `–${formatSourceTime(source.end_sec)}` : ''}` : '';
+          const openable = source.analysis_id && !source.deleted;
+          const target = openable ? ` onclick="openSource('${escapeHtml(source.analysis_id)}','${escapeHtml(source.kind || '')}',${source.start_sec ?? 'null'},${source.end_sec ?? 'null'})" onkeydown="activateSource(event,'${escapeHtml(source.analysis_id)}','${escapeHtml(source.kind || '')}',${source.start_sec ?? 'null'},${source.end_sec ?? 'null'})" tabindex="0"` : '';
+          const deleted = source.deleted ? ' · источник недоступен' : '';
+          const kind = sourceKindLabel(source.kind);
+          const title = source.title || kind;
+          return `<div class="answer-source${openable ? ' answer-source-clickable' : ''}"${target} role="${openable ? 'button' : 'article'}" aria-label="${escapeHtml(title + time)}"><span class="source-badge">${escapeHtml(source.id || '')}</span><span class="answer-source-content"><strong>${escapeHtml(title)}</strong><small>${escapeHtml(kind)}${escapeHtml(time)}${source.excerpt ? ` · ${escapeHtml(source.excerpt)}` : ''}${escapeHtml(deleted)}</small></span>${openable ? '<span class="answer-source-action">Открыть</span>' : ''}</div>`;
+      }).join('')}</div>`;
+    }
+    function clearQuestionMediaSelection(select) {
+      if (!select) return;
+      Array.from(select.options).forEach(option => { option.selected = false; });
+    }
+    function questionMediaSelection(select) {
+      if (!select) return false;
+      return Array.from(select.selectedOptions).some(option => option.value);
+    }
+    function syncQuestionMediaChoice(preferredType = null) {
+      const videos = document.getElementById('questionAssets');
+      const images = document.getElementById('questionImages');
+      if (!videos || !images) return;
+      let hasVideos = questionMediaSelection(videos);
+      let hasImages = questionMediaSelection(images);
+      if (hasVideos && hasImages) {
+        if (preferredType === 'image') {
+          clearQuestionMediaSelection(videos);
+          hasVideos = false;
+        } else {
+          clearQuestionMediaSelection(images);
+          hasImages = false;
+        }
+      }
+      images.disabled = hasVideos;
+      videos.disabled = hasImages;
+      images.setAttribute('aria-disabled', String(hasVideos));
+      videos.setAttribute('aria-disabled', String(hasImages));
     }
     async function openSource(analysisId, kind, startSec, endSec) {
       await showAnalysis(analysisId);
@@ -815,18 +865,26 @@
         input.focus();
         return;
       }
+      syncQuestionMediaChoice();
+      const image_asset_ids = Array.from(document.getElementById('questionImages').selectedOptions).map(option => option.value);
+      const asset_ids = Array.from(document.getElementById('questionAssets').selectedOptions).map(option => option.value);
+      if (asset_ids.length && image_asset_ids.length) {
+        document.getElementById('answer').textContent = 'Выберите либо видео, либо изображения — одновременно выбрать оба типа нельзя.';
+        return;
+      }
       questionPending = true;
       document.getElementById('answer').textContent = '';
       input.disabled = true;
       button.disabled = true;
       loading.hidden = false;
       try {
-        const image_asset_ids = Array.from(document.getElementById('questionImages').selectedOptions).map(option => option.value);
         const streamerId = document.getElementById('questionStreamer').value;
+        const recorded_from = document.getElementById('questionRecordedFrom').value || null;
+        const recorded_to = document.getElementById('questionRecordedTo').value || null;
         const response = await apiFetch('/api/v1/questions', {
           method: 'POST',
           headers: {'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID()},
-          body: JSON.stringify({question, mode: document.getElementById('questionMode').value, conversation_id: activeConversationId, profile_id: document.getElementById('questionProfile').value || null, streamer_ids: streamerId ? [streamerId] : [], image_asset_ids})
+          body: JSON.stringify({question, mode: document.getElementById('questionMode').value, conversation_id: activeConversationId, profile_id: document.getElementById('questionProfile').value || null, streamer_ids: streamerId ? [streamerId] : [], asset_ids, image_asset_ids, scope: {streamer_ids: streamerId ? [streamerId] : [], asset_ids, recorded_from, recorded_to}})
         });
         const body = await response.json();
         if (response.ok) {
@@ -865,7 +923,32 @@
       select.innerHTML = images.length
         ? images.map(item => '<option value="' + escapeHtml(item.id) + '"' + (selected.has(item.id) ? ' selected' : '') + '>' + escapeHtml(item.title || item.filename || 'Изображение') + '</option>').join('')
         : '<option disabled>Изображений пока нет</option>';
+      syncQuestionMediaChoice();
     }
+    async function loadQuestionAssets() {
+      const select = document.getElementById('questionAssets');
+      if (!select) return;
+      const selected = new Set(Array.from(select.selectedOptions).map(option => option.value));
+      const videos = [];
+      let cursor = null;
+      for (let page = 0; page < 100; page += 1) {
+        const params = new URLSearchParams({limit: '100'});
+        if (cursor) params.set('cursor', cursor);
+        const response = await apiFetch('/api/v1/assets?' + params.toString());
+        if (!response.ok) return;
+        const body = await response.json();
+        const pageItems = Array.isArray(body) ? body : (body.items || []);
+        videos.push(...pageItems.filter(item => String(item.media_type || '').startsWith('video/')));
+        cursor = Array.isArray(body) ? null : (body.next_cursor || null);
+        if (!cursor) break;
+      }
+      select.innerHTML = videos.length
+        ? videos.map(item => '<option value="' + escapeHtml(item.id) + '"' + (selected.has(item.id) ? ' selected' : '') + '>' + escapeHtml(item.title || item.filename || 'Видео') + '</option>').join('')
+        : '<option disabled>Видео пока нет</option>';
+      syncQuestionMediaChoice();
+    }
+    document.getElementById('questionAssets')?.addEventListener('change', () => syncQuestionMediaChoice('video'));
+    document.getElementById('questionImages')?.addEventListener('change', () => syncQuestionMediaChoice('image'));
     document.getElementById('question').addEventListener('keydown', event => {
       if (event.key === 'Enter' && !event.shiftKey) {
         event.preventDefault();
@@ -1480,7 +1563,12 @@
       if (!response.ok) { box.textContent = body.detail || 'Не удалось загрузить историю.'; updateConversationPagination(false, false); return; }
       const items = Array.isArray(body.items) ? body.items : [];
       conversationsNextCursor = body.next_cursor || null;
-      box.innerHTML = items.length ? items.map(item => '<button type="button" class="conversation-item" onclick="openConversation(\'' + escapeHtml(item.id) + '\')"><strong>' + escapeHtml(item.title || 'Диалог без названия') + '</strong><small>' + escapeHtml(formatDateTime(item.updated_at)) + ' · вопросов: ' + escapeHtml(item.question_count || 0) + '</small></button>').join('') : '<span>Диалогов пока нет.</span>';
+      box.innerHTML = items.length ? items.map(item => {
+        const sourceCount = Number(item.sourced_question_count || 0);
+        const sourceLabel = sourceCount ? ` · источники сохранены в ${sourceCount} ${sourceCount === 1 ? 'ответе' : 'ответах'}` : ' · источники не сохранены';
+        const preview = item.last_question ? `<span class="conversation-item-preview">${escapeHtml(item.last_question)}</span>` : '';
+        return '<button type="button" class="conversation-item" onclick="openConversation(\'' + escapeHtml(item.id) + '\')"><strong>' + escapeHtml(item.title || 'Диалог без названия') + '</strong>' + preview + '<small>' + escapeHtml(formatDateTime(item.updated_at)) + ' · вопросов: ' + escapeHtml(item.question_count || 0) + escapeHtml(sourceLabel) + '</small></button>';
+      }).join('') : '<span>Диалогов пока нет.</span>';
       updateConversationPagination(Boolean(conversationsNextCursor), items.length > 0);
     }
     function updateConversationPagination(hasNext, hasItems) {
@@ -1513,7 +1601,15 @@
         const response = message.status === 'completed'
           ? (message.answer || 'Ответ не получен.')
           : (message.error || 'Ответ ещё формируется.');
-        return '<article class="conversation-message"><div class="conversation-message-question"><span>Вопрос ' + (index + 1) + '</span><time>' + escapeHtml(formatDateTime(message.created_at)) + '</time></div><p class="conversation-question-text">' + escapeHtml(message.question || '') + '</p><div class="conversation-message-answer"><strong>Ответ' + escapeHtml(state) + '</strong><div class="answer-text">' + escapeHtml(response) + '</div></div></article>';
+        const messageSources = Array.isArray(message.sources) ? message.sources : [];
+        const sourceLabel = message.mode === 'general' ? 'Общий ответ модели' : (messageSources.length ? 'Источники сохранены' : 'Источники не найдены');
+        const sourceHtml = message.status === 'completed'
+          ? renderSourcesHtml(messageSources, message.mode === 'general' ? 'Для общего ответа материалы не использовались.' : 'Для этого ответа источники не были сохранены.')
+          : '';
+        const qualityHtml = message.status === 'completed' && (message.coverage || message.insufficient_evidence || (Array.isArray(message.warnings) && message.warnings.length))
+          ? '<div class="conversation-quality"><span>' + escapeHtml(message.insufficient_evidence ? 'Требует проверки' : 'Охват: ' + (message.coverage || 'не определён')) + '</span>' + (Array.isArray(message.warnings) && message.warnings.length ? '<small>' + escapeHtml(message.warnings.join(' ')) + '</small>' : '') + '</div>'
+          : '';
+        return '<article class="conversation-message"><div class="conversation-message-question"><span>Вопрос ' + (index + 1) + '</span><time>' + escapeHtml(formatDateTime(message.created_at)) + '</time></div><p class="conversation-question-text">' + escapeHtml(message.question || '') + '</p><div class="conversation-message-answer"><strong>Ответ · ' + escapeHtml(sourceLabel) + escapeHtml(state) + '</strong><div class="answer-text">' + escapeHtml(response) + '</div>' + qualityHtml + sourceHtml + '</div></article>';
       }).join('') + '</div>';
     }
     async function openConversation(conversationId) {
@@ -1528,6 +1624,27 @@
         document.getElementById('question').value = last.question || '';
         if (last.mode) document.getElementById('questionMode').value = last.mode;
         if (document.getElementById('questionProfile')) document.getElementById('questionProfile').value = last.profile_id || '';
+        const savedScope = last.scope || {};
+        const savedStreamer = (savedScope.streamer_ids || last.streamer_ids || [])[0] || '';
+        const streamerSelect = document.getElementById('questionStreamer');
+        if (streamerSelect) streamerSelect.value = savedStreamer;
+        const assetSelect = document.getElementById('questionAssets');
+        if (assetSelect) {
+          const selectedAssets = new Set(savedScope.asset_ids || last.asset_ids || []);
+          Array.from(assetSelect.options).forEach(option => { option.selected = selectedAssets.has(option.value); });
+        }
+        const imageSelect = document.getElementById('questionImages');
+        if (imageSelect) {
+          const selectedImages = new Set(last.image_asset_ids || []);
+          Array.from(imageSelect.options).forEach(option => { option.selected = selectedImages.has(option.value); });
+        }
+        const selectedImagesCount = (last.image_asset_ids || []).length;
+        const selectedVideosCount = (savedScope.asset_ids || last.asset_ids || []).length;
+        syncQuestionMediaChoice(selectedImagesCount && !selectedVideosCount ? 'image' : 'video');
+        const fromInput = document.getElementById('questionRecordedFrom');
+        const toInput = document.getElementById('questionRecordedTo');
+        if (fromInput) fromInput.value = savedScope.recorded_from || '';
+        if (toInput) toInput.value = savedScope.recorded_to || '';
       }
     }
     async function cancelJob(jobId) {
@@ -1662,7 +1779,7 @@
           }).join('') + '</ul><small class="muted">Оценка классификатора, не вероятность правильности ответа.</small></div>'
         : '';
       const transcriptHtml = transcript
-        ? '<div class="result-block"><h3>Транскрипция речи</h3><p class="result-pre">' + escapeHtml(transcript) + '</p></div>'
+        ? '<div class="result-block"><h3>Транскрипция речи</h3><p class="result-pre">' + escapeHtml(transcript) + '</p><small class="muted">Автоматическая расшифровка Whisper; возможны ошибки распознавания.</small></div>'
         : '<div class="result-block"><h3>Транскрипция речи</h3><p class="muted">Речь не обнаружена или транскрипция недоступна.</p></div>';
       const warningsHtml = '<div class="result-block"><h3>Предупреждения</h3><p class="' + (warnings.length ? 'error' : 'muted') + '">' + escapeHtml(warnings.join(' ') || 'Нет') + '</p></div>';
       const structured = analysis.structured_result && typeof analysis.structured_result === 'object' ? analysis.structured_result : {};
@@ -1680,7 +1797,18 @@
           ['visual', 'speech', 'audio'].map(kind => {
             const item = evidence[kind] && typeof evidence[kind] === 'object' ? evidence[kind] : {};
             const labels = {visual: 'Изображение', speech: 'Речь', audio: 'Звук'};
-            return '<div class="evidence-item"><span>' + labels[kind] + '</span><span class="muted">' + escapeHtml(item.status || 'нет данных') + '</span></div>';
+            // Older analyses did not persist evidence.visual.status. Derive
+            // it from the stored observations/frames so a valid visual result
+            // is not shown as "нет данных" after an application upgrade.
+            let status = item.status || '';
+            if (!status && kind === 'visual') {
+              const visualCount = ['observations', 'events', 'screen_text', 'interpretations']
+                .reduce((total, field) => total + (Array.isArray(item[field]) ? item[field].length : 0), 0);
+              status = visualCount || Number(sampling.persisted_frame_count || 0) ? 'available' : 'no_data';
+            }
+            const statusLabels = {available: 'данные доступны', completed: 'готово', no_speech: 'речь не обнаружена', no_data: 'нет данных', disabled: 'отключено', not_applicable: 'не применяется'};
+            const suffix = kind === 'visual' && item.frame_count ? ' · кадров: ' + item.frame_count : '';
+            return '<div class="evidence-item"><span>' + labels[kind] + '</span><span class="muted">' + escapeHtml(statusLabels[status] || status || 'нет данных') + escapeHtml(suffix) + '</span></div>';
           }).join('') + '</div></div>' : '';
       result.innerHTML = '<div class="result-block"><h3>Резюме</h3><p class="result-pre">' + escapeHtml(analysis.summary || 'Резюме пока отсутствует.') + '</p></div>' + sceneHtml + samplingHtml + transcriptHtml + eventsHtml + synthesisHtml + warningsHtml +
         '<div class="result-links"><button type="button" onclick="loadEvidence(\'segments\')">Сегменты</button><button type="button" onclick="loadEvidence(\'events\')">События</button><button type="button" onclick="loadEvidence(\'frames\')">Кадры</button></div>';
@@ -1836,6 +1964,7 @@
       loadAssets();
       loadConversations();
       loadQuestionImages();
+      loadQuestionAssets();
       loadStreamers();
       loadProfiles();
     }
@@ -1844,6 +1973,7 @@
     setInterval(() => { if (hasApiToken()) loadAssets(); }, 5000);
     setInterval(() => { if (hasApiToken()) loadConversations(); }, 5000);
     setInterval(() => { if (hasApiToken()) loadQuestionImages(); }, 5000);
+    setInterval(() => { if (hasApiToken()) loadQuestionAssets(); }, 5000);
   </script>
 </body>
 </html>

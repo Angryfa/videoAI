@@ -10,6 +10,7 @@ import secrets
 import shutil
 import sqlite3
 import uuid
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -19,6 +20,10 @@ from fastapi import APIRouter, File, Form, Header, HTTPException, Request, Uploa
 from fastapi.responses import FileResponse, Response, StreamingResponse
 
 from app.schemas import MediaTicketCreate, UUIDString
+from app.logging_config import log_event
+
+
+LOGGER = logging.getLogger("ai_video.assets_api")
 
 
 @dataclass(frozen=True)
@@ -149,6 +154,16 @@ def build_assets_router(deps: AssetsRouterDependencies) -> APIRouter:
                 )
             response = {"asset_id": asset_id, "status": "uploaded", "size_bytes": size, **media_info}
             deps.store_idempotent_response(idempotency_key, "/api/v1/assets", request_hash, response)
+            log_event(
+                LOGGER,
+                "asset_uploaded",
+                "Материал загружен и сохранён.",
+                asset_id=asset_id,
+                filename=file.filename or "upload",
+                media_type=content_type,
+                size_bytes=size,
+                streamer_id=streamer_id,
+            )
             return response
         except Exception:
             destination.unlink(missing_ok=True)
@@ -440,6 +455,7 @@ def build_assets_router(deps: AssetsRouterDependencies) -> APIRouter:
                     shutil.rmtree(deps.upload_dir / "frames" / analysis_id, ignore_errors=True)
             connection.execute("DELETE FROM assets WHERE id = ?", (asset_id,))
         Path(asset["path"]).unlink(missing_ok=True)
+        log_event(LOGGER, "asset_deleted", "Материал и связанные результаты удалены.", asset_id=asset_id)
         return Response(status_code=204)
 
     return router

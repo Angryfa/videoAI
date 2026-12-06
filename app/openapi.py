@@ -54,7 +54,9 @@ OPERATION_DESCRIPTIONS = {
     ("get", "/api/v1/media/tickets/{ticket}/content"): "Потоково отдаёт видео или кадр по временной ссылке; поддерживает HTTP Range и не принимает обычные API-токены в URL.",
     ("get", "/api/v1/auth/me"): "Проверяет текущий Bearer-токен и возвращает пользователя, его роль и доступ к сервису.",
     ("post", "/api/v1/auth/revoke"): "Немедленно отзывает токен из заголовка Authorization.",
+    ("post", "/api/v1/auth/password"): "Меняет пароль текущего пользователя и отзывает его остальные активные токены. Требуется текущий Bearer-токен.",
     ("get", "/api/v1/admin/users"): "Постраничный список пользователей и число их активных токенов. Требуется роль администратора.",
+    ("get", "/api/v1/admin/logs"): "Возвращает последние структурированные эксплуатационные события запуска приложения, worker-цикла и заданий. Требуется роль администратора; секреты не выдаются.",
     ("get", "/api/v1/admin/tokens"): "Постраничный список токенов с безопасным префиксом вместо секрета. Требуется роль администратора.",
     ("post", "/api/v1/admin/users/{user_id}/tokens"): "Выдаёт пользователю новый токен. Полный секрет возвращается только один раз.",
     ("patch", "/api/v1/admin/users/{user_id}/access"): "Включает или отключает доступ пользователя к защищённым функциям.",
@@ -100,9 +102,9 @@ OPERATION_DESCRIPTIONS = {
     ("get", "/api/v1/analyses/{analysis_id}/events"): "Возвращает курсорную страницу звуковых или визуальных событий анализа.",
     ("get", "/api/v1/analyses/{analysis_id}/frames"): "Возвращает курсорную страницу кадров с таймкодами и ссылками на содержимое.",
     ("get", "/api/v1/analyses/{analysis_id}/frames/{frame_id}/content"): "Отдаёт JPEG/PNG-кадр анализа как бинарное содержимое.",
-    ("post", "/api/v1/questions"): "Ставит вопрос по сохранённым материалам в очередь. Передайте conversation_id, чтобы продолжить диалог.",
+    ("post", "/api/v1/questions"): "Ставит вопрос по сохранённым материалам в очередь. Передайте conversation_id, чтобы продолжить диалог. Выберите либо видео (asset_ids), либо изображения (image_asset_ids): одновременно оба типа запрещены.",
     ("get", "/api/v1/questions/{question_id}"): "Возвращает вопрос, ответ, источники, предупреждения и состояние задания.",
-    ("get", "/api/v1/conversations"): "Возвращает историю диалогов с количеством вопросов и курсором следующей страницы.",
+        ("get", "/api/v1/conversations"): "Возвращает историю диалогов с количеством вопросов, наличием сохранённых источников и курсором следующей страницы.",
     ("get", "/api/v1/conversations/{conversation_id}"): "Возвращает сообщения выбранного диалога курсорными страницами.",
     ("get", "/api/v1/results/{target_type}/{target_id}/revisions"): "Возвращает ревизии сегмента, события или ответа.",
     ("post", "/api/v1/results/{target_type}/{target_id}/revisions/{revision}/restore"): "Восстанавливает выбранную ревизию сегмента, события или ответа. Передайте expected_revision для защиты от конкурентного изменения.",
@@ -114,9 +116,12 @@ OPERATION_DESCRIPTIONS = {
 
 PARAMETER_DESCRIPTIONS = {
     "limit": "Размер страницы: от 1 до 100. По умолчанию 20.",
+    "level": "Необязательный фильтр уровня журнала: DEBUG, INFO, WARNING, ERROR или CRITICAL.",
+    "event": "Необязательный фильтр имени структурированного события, например job_failed или application_startup_complete.",
     "cursor": "Курсор из next_cursor предыдущего ответа. Не изменяйте его вручную.",
     "status": "Фильтр по статусу задания или материала.",
     "type": "Тип задания: analysis, question или index_update.",
+    "probe": "Если true, дополнительно выполнить ограниченную проверку CLI, импортов и короткого реального inference включённых runtime; для probe=true нужен Bearer-токен администратора. По умолчанию модели не запускаются.",
     "streamer_id": "UUID стримера для фильтрации или привязки материала.",
     "profile_id": "UUID профиля анализа.",
     "asset_id": "UUID сохранённого материала.",
@@ -140,6 +145,10 @@ PROPERTY_DESCRIPTIONS = {
     "LoginCreate": {
         "username": "Логин пользователя.",
         "password": "Пароль пользователя.",
+    },
+    "PasswordChange": {
+        "current_password": "Текущий пароль для подтверждения смены.",
+        "new_password": "Новый пароль длиной от 12 до 200 символов.",
     },
     "AccessUpdate": {"enabled": "Разрешить или запретить доступ пользователя к защищённым функциям."},
     "StreamerCreate": {
@@ -186,10 +195,10 @@ PROPERTY_DESCRIPTIONS = {
         "mode": "knowledge использует базу знаний; general разрешает общий ответ.",
         "conversation_id": "UUID существующего диалога для продолжения истории.",
         "streamer_ids": "Ограничить поиск указанными стримерами.",
-        "asset_ids": "Ограничить поиск указанными материалами.",
+        "asset_ids": "UUID выбранных видео; нельзя передавать одновременно с image_asset_ids.",
         "scope": "Дополнительный фильтр стримера, материала и периода.",
         "profile_id": "Профиль, зафиксированный для контекста вопроса.",
-        "image_asset_ids": "Материалы-изображения, которые нужно добавить в вопрос.",
+        "image_asset_ids": "UUID выбранных изображений; нельзя передавать одновременно с asset_ids.",
     },
     "QuestionScope": {
         "streamer_ids": "UUID стримеров, входящих в область поиска.",
@@ -235,10 +244,11 @@ def _swagger_example(path: str, method: str, status: str) -> Any:
     exact: dict[tuple[str, str], Any] = {
         ("get", "/api/v1/config/ui"): {"design": "v1.0"},
         ("get", "/api/v1/health"): {"status": "ok", "database": "sqlite", "model_runtime": "mlx-vlm"},
-        ("get", "/api/v1/ready"): {"status": "ready", "checks": {"database": "ok", "storage": "ok", "ffmpeg": "ok", "ffprobe": "ok", "model_runtime": "ok", "worker": "ok"}},
+        ("get", "/api/v1/ready"): {"status": "ready", "checks": {"database": "ok", "storage": "ok", "ffmpeg": "ok", "ffprobe": "ok", "model_runtime": "ok", "model_inference_probe": "not_run", "transcription_inference_probe": "not_run", "embeddings_inference_probe": "not_run", "audio_events_inference_probe": "not_run", "worker": "ok", "infrastructure": "ok", "analysis_profile": "ok", "probe_mode": "not_run"}},
         ("post", "/api/v1/auth/register"): {"id": "uuid", "username": "user1", "role": "member", "created_at": "2026-12-03T10:00:00Z"},
         ("get", "/api/v1/auth/me"): {"id": "uuid", "username": "Admin", "role": "admin", "access_enabled": True},
         ("post", "/api/v1/auth/revoke"): {"status": "revoked"},
+        ("post", "/api/v1/auth/password"): {"status": "password_changed"},
         ("get", "/api/v1/admin/backups"): {"items": [{"filename": "backup-20261203-100000.tar.gz", "size_bytes": 123456, "created_at": "2026-12-03T10:00:00Z"}]},
         ("post", "/api/v1/admin/backup"): {"status": "completed", "filename": "backup-20261203-100000.tar.gz", "size_bytes": 123456, "verified": True},
         ("post", "/api/v1/admin/backups/{filename}/verify"): {"status": "verified", "filename": "backup-20261203-100000.tar.gz", "size_bytes": 123456, "verified_at": "2026-12-03T10:00:00Z"},
@@ -293,7 +303,7 @@ def _swagger_example(path: str, method: str, status: str) -> Any:
         ("get", "/api/v1/jobs"): {"items": [{"id": job_id, "type": "analysis", "analysis_id": analysis_id, "question_id": None, "status": "running", "stage": "vision", "progress": {"processed_units": 4, "total_units": 12, "unit": "segment"}, "attempt": 1, "error": None, "created_at": timestamp, "updated_at": timestamp}], "next_cursor": None},
         ("get", "/api/v1/jobs/{job_id}"): {"id": job_id, "type": "analysis", "analysis_id": analysis_id, "question_id": None, "status": "running", "stage": "vision", "progress": {"processed_units": 4, "total_units": 12, "unit": "segment"}, "attempt": 1, "error": None, "created_at": timestamp, "updated_at": timestamp},
         ("post", "/api/v1/questions"): {"question_id": question_id, "conversation_id": user_id, "job_id": job_id, "status": "queued", "model_id": "mlx-community/Qwen3.5-4B-4bit", "model_revision": "deployed-model-revision", "model_config_revision": "config-revision", "prompt_revision": "qwen-question-v1", "embedding_index_version": "qwen3-embedding-0.6b-v1", "knowledge_revision": 1},
-        ("get", "/api/v1/conversations"): {"items": [{"id": user_id, "title": "Сравнение видео", "created_at": timestamp, "updated_at": timestamp, "question_count": 1}], "next_cursor": None},
+        ("get", "/api/v1/conversations"): {"items": [{"id": user_id, "title": "Сравнение видео", "created_at": timestamp, "updated_at": timestamp, "question_count": 1, "last_question": "Сравни выбранные видео", "last_status": "completed", "sourced_question_count": 1}], "next_cursor": None},
         ("get", "/api/v1/feedback"): {"items": [], "next_cursor": None},
     })
     if (method.lower(), path) in exact:
@@ -301,7 +311,7 @@ def _swagger_example(path: str, method: str, status: str) -> Any:
     if path == "/api/v1/health":
         return {"status": "ok", "database": "sqlite", "model_runtime": "mlx-vlm"}
     if path == "/api/v1/ready":
-        return {"status": "ready", "checks": {"database": "ok", "storage": "ok", "model_runtime": "ok"}}
+        return {"status": "ready", "checks": {"database": "ok", "storage": "ok", "model_runtime": "ok", "model_inference_probe": "not_run", "transcription_inference_probe": "not_run", "embeddings_inference_probe": "not_run", "audio_events_inference_probe": "not_run", "infrastructure": "ok", "analysis_profile": "ok", "probe_mode": "not_run"}}
     if path.endswith("/auth/token"):
         return {"access_token": "eyJ...example...", "token_type": "bearer", "username": "Admin", "role": "admin", "access_enabled": True}
     if path.endswith("/auth/me"):
@@ -458,7 +468,7 @@ def _contract_schemas() -> dict[str, Any]:
             "language": nullable({"type": "string"}),
             "speaker_id": nullable({"type": "string"}),
             "evidence_kind": {"type": "string", "enum": ["speech", "visual", "audio_event", "user_input", "interpretation"]},
-            "review_status": {"type": "string", "enum": ["unreviewed", "confirmed", "corrected", "rejected"]},
+            "review_status": {"type": "string", "enum": ["unreviewed", "confirmed", "corrected", "rejected", "superseded"]},
             "revision": {"type": "integer", "minimum": 1},
             "created_at": timestamp,
             "updated_at": timestamp,
@@ -477,7 +487,7 @@ def _contract_schemas() -> dict[str, Any]:
             "score": nullable({"type": "number", "minimum": 0, "maximum": 1}),
             "evidence_kind": {"type": "string", "enum": ["visual", "audio_event", "interpretation"]},
             "details": {"type": "object"},
-            "review_status": {"type": "string", "enum": ["unreviewed", "confirmed", "corrected", "rejected"]},
+            "review_status": {"type": "string", "enum": ["unreviewed", "confirmed", "corrected", "rejected", "superseded"]},
             "revision": {"type": "integer", "minimum": 1},
             "created_at": timestamp,
             "updated_at": timestamp,
@@ -509,6 +519,7 @@ def _contract_schemas() -> dict[str, Any]:
             "enable_scene_change_frames": {"type": "boolean"},
             "scene_change_threshold": {"type": "number", "minimum": 0, "maximum": 1},
             "max_tokens": {"type": "integer", "minimum": 1},
+            "enable_summary_synthesis": {"type": "boolean", "description": "Включает отдельный текстовый этап общей сводки по речи, изображению и звуку."},
             "context_max_tokens": {"type": "integer", "minimum": 1},
             "visual_retries": {"type": "integer", "minimum": 0},
             "timeout_seconds": {"type": "number", "exclusiveMinimum": 0},
@@ -516,6 +527,7 @@ def _contract_schemas() -> dict[str, Any]:
             "question_timeout_seconds": {"type": "number", "exclusiveMinimum": 0},
             "enable_transcription": {"type": "boolean"},
             "whisper_model": {"type": "string"},
+            "whisper_model_revision": {"type": ["string", "null"], "description": "Закреплённая ревизия локального snapshot Whisper."},
             "whisper_language": {"type": "string"},
             "whisper_max_tokens": {"type": "integer", "minimum": 1},
             "whisper_timeout_seconds": {"type": "number", "exclusiveMinimum": 0},
@@ -605,7 +617,7 @@ def _contract_schemas() -> dict[str, Any]:
         "AnalysisRevision": obj({"id": uuid_prop, "analysis_id": uuid_prop, "revision": {"type": "integer", "minimum": 1}, "summary": {"type": "string"}, "structured_result": {"type": "object"}, "transcript": {"type": "string"}, "audio_events": {"type": "array", "items": ref("AudioEvent")}, "warnings": {"type": "array", "items": {"type": "string"}}, "review_status": {"type": "string"}, "source": {"type": "string"}, "created_at": timestamp}, ("id", "analysis_id", "revision", "summary", "warnings", "created_at")),
         "AnalysisRevisionPage": obj({"items": {"type": "array", "items": ref("AnalysisRevision")}, "current_revision": nullable({"type": "integer", "minimum": 1})}, ("items", "current_revision")),
         "QuestionAccepted": obj({"question_id": uuid_prop, "conversation_id": uuid_prop, "job_id": uuid_prop, "status": {"type": "string", "enum": ["queued"]}, "model_id": nullable({"type": "string"}), "model_revision": nullable({"type": "string"}), "model_config_revision": nullable({"type": "string"}), "prompt_revision": {"type": "string"}, "embedding_index_version": nullable({"type": "string"}), "knowledge_revision": {"type": "integer", "minimum": 0}}, ("question_id", "conversation_id", "job_id", "status", "knowledge_revision")),
-        "ConversationSummary": obj({"id": uuid_prop, "title": {"type": "string"}, "created_at": timestamp, "updated_at": timestamp, "question_count": {"type": "integer", "minimum": 0}}, ("id", "title", "created_at", "updated_at", "question_count")),
+        "ConversationSummary": obj({"id": uuid_prop, "title": {"type": "string"}, "created_at": timestamp, "updated_at": timestamp, "question_count": {"type": "integer", "minimum": 0}, "last_question": nullable({"type": "string"}), "last_status": nullable({"type": "string"}), "sourced_question_count": {"type": "integer", "minimum": 0}}, ("id", "title", "created_at", "updated_at", "question_count", "last_question", "last_status", "sourced_question_count")),
         "ConversationPage": page(ref("ConversationSummary")),
         "Conversation": obj({"id": uuid_prop, "title": {"type": "string"}, "created_at": timestamp, "updated_at": timestamp, "questions": {"type": "array", "items": ref("QuestionResult")}, "next_cursor": nullable({"type": "string"})}, ("id", "title", "created_at", "updated_at", "questions", "next_cursor")),
         "ResultRevision": obj({"id": uuid_prop, "target_type": {"type": "string", "enum": ["segment", "event", "answer"]}, "target_id": uuid_prop, "revision": {"type": "integer", "minimum": 1}, "value": {"type": "object"}, "source": {"type": "string"}, "feedback_id": nullable_uuid, "created_at": timestamp}, ("id", "target_type", "target_id", "revision", "value", "created_at")),
@@ -803,13 +815,14 @@ def install_openapi(app: FastAPI) -> None:
         source_common = {
             "id": {"type": "string", "example": "S1"},
             "excerpt": {"type": "string"},
-            "review_status": {"type": "string", "enum": ["unreviewed", "confirmed", "corrected", "rejected"]},
+            "review_status": {"type": "string", "enum": ["unreviewed", "confirmed", "corrected", "rejected", "superseded"]},
         }
         components["schemas"].update({
-            "TranscriptSource": {"type": "object", "properties": {**source_common, "kind": {"type": "string", "enum": ["transcript", "speech"]}, "asset_id": {"type": "string", "format": "uuid"}, "analysis_id": {"type": "string", "format": "uuid"}, "evidence_id": {"type": "string", "format": "uuid"}, "title": {"type": "string"}, "start_sec": {"type": "number", "minimum": 0}, "end_sec": {"type": "number", "exclusiveMinimum": 0}}, "required": ["id", "kind", "asset_id", "analysis_id", "evidence_id", "start_sec", "end_sec", "excerpt", "review_status"]},
+            "TranscriptSource": {"type": "object", "properties": {**source_common, "kind": {"type": "string", "enum": ["transcript", "speech"]}, "asset_id": {"type": "string", "format": "uuid"}, "analysis_id": {"type": "string", "format": "uuid"}, "evidence_id": {"type": "string", "format": "uuid"}, "source_segment_id": {"type": ["string", "null"], "format": "uuid", "description": "Для цитаты — точный Whisper-сегмент, из которого взят интервал."}, "title": {"type": "string"}, "start_sec": {"type": "number", "minimum": 0}, "end_sec": {"type": "number", "exclusiveMinimum": 0}}, "required": ["id", "kind", "asset_id", "analysis_id", "evidence_id", "start_sec", "end_sec", "excerpt", "review_status"]},
             "VisualSource": {"type": "object", "properties": {**source_common, "kind": {"type": "string", "enum": ["visual"]}, "asset_id": {"type": "string", "format": "uuid"}, "analysis_id": {"type": "string", "format": "uuid"}, "evidence_id": {"type": "string", "format": "uuid"}, "title": {"type": "string"}, "start_sec": {"type": ["number", "null"], "minimum": 0}, "end_sec": {"type": ["number", "null"], "exclusiveMinimum": 0}, "details": {"type": "object"}}, "required": ["id", "kind", "asset_id", "evidence_id", "excerpt", "review_status"]},
             "AudioEventSource": {"type": "object", "properties": {**source_common, "kind": {"type": "string", "enum": ["audio_event"]}, "asset_id": {"type": "string", "format": "uuid"}, "analysis_id": {"type": "string", "format": "uuid"}, "evidence_id": {"type": "string", "format": "uuid"}, "title": {"type": "string"}, "start_sec": {"type": "number", "minimum": 0}, "end_sec": {"type": "number", "exclusiveMinimum": 0}, "details": {"type": "object"}}, "required": ["id", "kind", "asset_id", "analysis_id", "evidence_id", "start_sec", "end_sec", "excerpt", "review_status"]},
             "KnowledgeSource": {"type": "object", "properties": {**source_common, "kind": {"type": "string", "enum": ["knowledge"]}, "knowledge_id": {"type": "string", "format": "uuid"}, "revision": {"type": "integer", "minimum": 1}, "source": {"type": "string"}}, "required": ["id", "kind", "knowledge_id", "revision", "excerpt", "review_status"]},
+            "AnalysisCorrectionSource": {"type": "object", "properties": {**source_common, "kind": {"type": "string", "enum": ["analysis_correction"]}, "asset_id": {"type": "string", "format": "uuid"}, "analysis_id": {"type": "string", "format": "uuid"}, "evidence_id": {"type": "string", "format": "uuid"}, "title": {"type": "string"}, "revision": {"type": "integer", "minimum": 1}, "start_sec": {"type": ["number", "null"], "minimum": 0}, "end_sec": {"type": ["number", "null"], "exclusiveMinimum": 0}, "details": {"type": "object"}}, "required": ["id", "kind", "asset_id", "analysis_id", "evidence_id", "revision", "excerpt", "review_status"]},
         })
         components["schemas"]["EvidenceSource"] = {
             "oneOf": [
@@ -817,8 +830,9 @@ def install_openapi(app: FastAPI) -> None:
                 {"$ref": "#/components/schemas/VisualSource"},
                 {"$ref": "#/components/schemas/AudioEventSource"},
                 {"$ref": "#/components/schemas/KnowledgeSource"},
+                {"$ref": "#/components/schemas/AnalysisCorrectionSource"},
             ],
-            "discriminator": {"propertyName": "kind", "mapping": {"transcript": "#/components/schemas/TranscriptSource", "speech": "#/components/schemas/TranscriptSource", "visual": "#/components/schemas/VisualSource", "audio_event": "#/components/schemas/AudioEventSource", "knowledge": "#/components/schemas/KnowledgeSource"}},
+            "discriminator": {"propertyName": "kind", "mapping": {"transcript": "#/components/schemas/TranscriptSource", "speech": "#/components/schemas/TranscriptSource", "visual": "#/components/schemas/VisualSource", "audio_event": "#/components/schemas/AudioEventSource", "knowledge": "#/components/schemas/KnowledgeSource", "analysis_correction": "#/components/schemas/AnalysisCorrectionSource"}},
             "description": "Дискриминированный источник ответа: речевой/визуальный/звуковой фрагмент или пользовательское знание.",
         }
         schema_examples = {

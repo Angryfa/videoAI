@@ -127,6 +127,41 @@ def _is_asset_count_question(question: str) -> bool:
 
 
 _SOURCE_REF_RE = re.compile(r"\[\s*(S\d+)\s*\]", re.IGNORECASE)
+_CITATION_TOKEN_RE = re.compile(r"[\wА-Яа-яЁё-]{4,}")
+_CITATION_STOPWORDS = {
+    "источник", "источника", "материал", "материалы", "видео", "запись",
+    "стример", "стримера", "человек", "видно", "показывает", "показан",
+    "показаны", "делает", "делается", "снова", "секунд", "секунды",
+    "source", "video", "person", "shows", "shown",
+}
+_CITATION_NUMBER_TOKENS = {
+    "ноль", "нулевой", "один", "одна", "одно", "первый", "первая", "первое",
+    "два", "две", "второй", "вторая", "второе", "три", "третий", "третья", "третье",
+    "четыре", "четвёртый", "четвертый", "четвёртая", "четвертая", "пять", "пятый", "пятая",
+    "шесть", "шестой", "шестая", "семь", "седьмой", "седьмая", "восемь", "восьмой", "восьмая",
+    "девять", "девятый", "девятая", "десять", "десятый", "десятая",
+}
+
+
+def _citation_content_tokens(value: Any) -> set[str]:
+    return {
+        token.casefold()
+        for token in _CITATION_TOKEN_RE.findall(str(value or ""))
+        if token.casefold() not in _CITATION_STOPWORDS
+    }
+
+
+def _citation_number_tokens(value: Any) -> set[str]:
+    """Extract numbers separately so contradictory counts do not look supported.
+
+    A lexical overlap such as ``пальца`` is not enough to prove that a source
+    saying "два пальца" supports an answer saying "пять пальцев".  This small
+    deterministic check is intentionally conservative: it only lowers the
+    evidence status when the answer introduces a number absent from its cited
+    source.
+    """
+    tokens = {token.casefold() for token in _CITATION_TOKEN_RE.findall(str(value or ""))}
+    return {token for token in tokens if token in _CITATION_NUMBER_TOKENS or token.isdigit()}
 
 
 def _validate_answer_citations(
@@ -153,7 +188,128 @@ def _validate_answer_citations(
         return "missing", [
             "Ответ модели не содержит проверяемых ссылок на источники."
         ]
+    # A syntactically valid marker is not evidence by itself. Use a
+    # conservative lexical check for each cited sentence so an answer such
+    # as “стример выиграл миллион [S1]” cannot be labelled fully supported
+    # when S1 only says that the person drinks water. This is deliberately a
+    # warning-level heuristic; semantic verification still belongs to the
+    # acceptance set with human labels.
+    unsupported: list[str] = []
+    for marker in sorted(cited):
+        source = next((item for item in sources if str(item.get("id", "")).upper() == marker), None)
+        if source is None:
+            continue
+        source_tokens = _citation_content_tokens(
+            " ".join(str(source.get(field, "")) for field in ("title", "excerpt", "details"))
+        )
+        sentence = next(
+            (
+                part for part in re.split(r"(?<=[.!?])\s+|\n+", answer or "")
+                if re.search(rf"\[\s*{re.escape(marker)}\s*\]", part, re.IGNORECASE)
+            ),
+            answer or "",
+        )
+        claim_text = _SOURCE_REF_RE.sub("", sentence)
+        claim_tokens = _citation_content_tokens(claim_text)
+        claim_numbers = _citation_number_tokens(claim_text)
+        source_numbers = _citation_number_tokens(
+            " ".join(str(source.get(field, "")) for field in ("title", "excerpt", "details"))
+        )
+        provenance_missing = (
+            str(source.get("kind") or "") == "quote"
+            and not source.get("source_segment_id")
+        )
+        invalid_interval = False
+        if str(source.get("kind") or "") == "quote":
+            try:
+                invalid_interval = (
+                    source.get("start_sec") is None
+                    or source.get("end_sec") is None
+                    or float(source.get("start_sec")) >= float(source.get("end_sec"))
+                )
+            except (TypeError, ValueError):
+                invalid_interval = True
+        if (
+            not claim_tokens
+            or source_tokens.isdisjoint(claim_tokens)
+            or bool(claim_numbers - source_numbers)
+            or provenance_missing
+            or invalid_interval
+        ):
+            unsupported.append(marker)
+    if unsupported:
+        return "unverified", [
+            "Ссылки есть, но содержание утверждений не подтверждено текстом источников: "
+            + ", ".join(unsupported) + "."
+        ]
     return "valid", []
+
+
+def _format_source_for_context(source: dict[str, Any]) -> str:
+    """Render one complete evidence block for the model context.
+
+    Retrieval assigns immutable source IDs before this function runs. Keeping
+    one block per source prevents a character-budget cut from silently
+    joining the end of one timestamp to the beginning of another source.
+    """
+    source_id = str(source.get("id") or "S?")
+    kind = str(source.get("kind") or "evidence")
+    title = str(source.get("title") or source.get("source") or "Материал")
+    excerpt = str(source.get("excerpt") or "").strip()
+    start = source.get("start_sec")
+    end = source.get("end_sec")
+    interval = f" [{start}–{end} сек]" if start is not None or end is not None else ""
+    return f"[{source_id}] {title} · {kind}{interval}: {excerpt}".strip()
+
+
+def _build_bounded_source_context(
+    sources: list[dict[str, Any]],
+    *,
+    prefix: str,
+    max_chars: int,
+) -> tuple[str, list[dict[str, Any]], bool]:
+    """Build a bounded prompt from whole source blocks.
+
+    The collector orders direct retrieval hits before anchors, so retaining
+    complete blocks in that order guarantees that a rare late-video hit is
+    not lost behind the first minutes of a recording. The returned source list
+    is exactly the list visible to the model and therefore exactly the list
+    persisted as citations for the answer.
+    """
+    budget = max(1, int(max_chars))
+    parts: list[str] = []
+    prefix_text = prefix.strip()
+    prefix_truncated = len(prefix_text) > budget // 4
+    if prefix_truncated:
+        prefix_text = prefix_text[: max(0, budget // 4)].rstrip()
+    if prefix_text:
+        parts.append(prefix_text)
+        budget -= len(prefix_text)
+    selected: list[dict[str, Any]] = []
+    truncated = prefix_truncated
+    for source in sources:
+        block = _format_source_for_context(source)
+        separator = "\n\n" if parts else ""
+        available = budget - len(separator)
+        if available <= 0:
+            truncated = True
+            break
+        if len(block) > available:
+            # Preserve the ID, title and interval even when the final block
+            # itself is larger than the remaining budget.
+            if selected:
+                truncated = True
+                break
+            block = block[:available].rstrip()
+            truncated = True
+        parts.append(block)
+        budget -= len(separator) + len(block)
+        selected.append(source)
+        if truncated:
+            break
+    if len(selected) < len(sources):
+        truncated = True
+    return "".join((part if index == 0 else "\n\n" + part) for index, part in enumerate(parts)), selected, truncated
 
 
 def _question_profile_context(
@@ -252,6 +408,12 @@ def complete_question(
     cached = deps.cached_idempotent_response(idempotency_key, "/api/v1/questions", request_hash)
     if cached is not None:
         return cached
+    effective_asset_ids = payload.scope.asset_ids if payload.scope else payload.asset_ids
+    if effective_asset_ids and payload.image_asset_ids:
+        raise HTTPException(
+            422,
+            "Нельзя одновременно выбирать видео и изображения для одного вопроса. Выберите один тип материалов.",
+        )
     conversation_id = payload.conversation_id or str(uuid.uuid4())
     question_id = question_id or str(uuid.uuid4())
     # A queued question owns the exact model settings captured at enqueue
@@ -363,11 +525,23 @@ def complete_question(
             matches,
             knowledge_matches,
             max_sources=500 if full_scope else 50,
+            question=payload.question,
         )
     except TypeError as exc:
-        if "max_sources" not in str(exc):
+        # Keep injected adapters from older integrations usable while the
+        # built-in collector receives the query-aware ranking contract.
+        if "question" not in str(exc) and "max_sources" not in str(exc):
             raise
-        structured_sources = deps.collect_question_sources(matches, knowledge_matches)
+        try:
+            structured_sources = deps.collect_question_sources(
+                matches,
+                knowledge_matches,
+                max_sources=500 if full_scope else 50,
+            )
+        except TypeError as fallback_exc:
+            if "max_sources" not in str(fallback_exc):
+                raise
+            structured_sources = deps.collect_question_sources(matches, knowledge_matches)
     coverage = "partial" if structured_sources else "unknown"
     insufficient_evidence = not bool(structured_sources)
     warnings: list[str] = []
@@ -481,49 +655,29 @@ def complete_question(
         insufficient_evidence = False
         warnings = ["Количество рассчитано по записям видео в базе данных."]
     elif structured_sources:
-        analysis_snippets = []
-        for row in matches:
-            analysis_sources = [source for source in structured_sources if source.get("analysis_id") == row["id"]]
-            block = f"Источник: {row['title']}"
-            if analysis_sources:
-                evidence_lines = []
-                for source in analysis_sources:
-                    source_id = source.get("id", "S?")
-                    if source.get("kind") == "analysis":
-                        evidence_lines.append(f"[{source_id}] {source.get('excerpt', '')}")
-                        continue
-                    start = source.get("start_sec") if source.get("start_sec") is not None else "?"
-                    end = source.get("end_sec") if source.get("end_sec") is not None else "?"
-                    evidence_lines.append(f"[{source_id}] {source.get('kind', 'evidence')} {start}–{end} сек: {source.get('excerpt', '')}")
-                block += "\n\n" + "\n".join(evidence_lines)
-            else:
-                # Defensive fallback for legacy rows without structured
-                # evidence. Never re-introduce a superseded aggregate
-                # summary after a lower-level correction.
-                block += "\n\nПодтверждённых фрагментов для этого источника нет."
-            analysis_snippets.append(block)
-        snippets = "\n\n---\n\n".join(analysis_snippets)
-        if knowledge_matches:
-            knowledge_text = "\n\n".join(
-                f"[{next((source['id'] for source in structured_sources if source.get('knowledge_id') == row['id']), 'S?')}] [Пользовательское знание] {row['text']}"
-                for row in knowledge_matches
-            )
-            snippets = f"{snippets}\n\n{knowledge_text}" if snippets else knowledge_text
-        model_context = snippets
-        if profile_context:
-            model_context = profile_context + "\n\n" + model_context
-        if conversation_context:
-            model_context = conversation_context + "\n\n" + model_context
         try:
             context_max_tokens = max(1024, int(effective_settings.get("context_max_tokens", 16384)))
         except (TypeError, ValueError):
             context_max_tokens = 16384
         context_max_chars = context_max_tokens * 4
-        if full_scope and len(model_context) > context_max_chars:
+        context_prefix = "\n\n".join(
+            part for part in (profile_context, conversation_context)
+            if part
+        )
+        model_context, structured_sources, context_truncated = _build_bounded_source_context(
+            structured_sources,
+            prefix=context_prefix,
+            max_chars=context_max_chars,
+        )
+        snippets = model_context
+        if context_truncated:
             warnings.append(
-                f"Полный набор источников найден, но контекст модели ограничен примерно {context_max_tokens} токенами; "
+                f"Найдено больше источников, чем помещается в контекст модели "
+                f"(лимит около {context_max_tokens} токенов); переданы наиболее релевантные полные фрагменты, "
                 "ответ имеет частичный охват и требует проверки."
             )
+            coverage = "partial"
+            insufficient_evidence = True
         generated_answer = _call_model(
             deps.run_qwen_question,
             question_for_model,

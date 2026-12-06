@@ -6,14 +6,16 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
 import threading
 import time
+import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -69,6 +71,7 @@ from app.services.search import (
     store_analysis_embedding as _store_analysis_embedding,
     store_knowledge_embedding as _store_knowledge_embedding,
 )
+from app.logging_config import configure_logging, log_event
 from app.routers.access import AccessRouterDependencies, build_access_router
 from app.routers.analysis import AnalysisRouterDependencies, build_analysis_router
 from app.routers.assets import AssetsRouterDependencies, build_assets_router
@@ -95,6 +98,7 @@ UPLOAD_DIR = DATA_DIR / "uploads"
 DB_PATH = DATA_DIR / "app.db"
 STATIC_DIR = ROOT / "static"
 LOGGER = logging.getLogger("ai_video")
+LOG_FILE = configure_logging(app_config(), root=ROOT)
 
 
 def ensure_queue_capacity() -> None:
@@ -115,6 +119,7 @@ MAX_REQUESTS_PER_MINUTE = max(0, int(app_config().get("max_requests_per_minute",
 VIDEO_TYPES = {"video/mp4"}
 IMAGE_TYPES = {"image/jpeg", "image/png"}
 WORKER_STARTED = False
+WORKER_STOP_EVENT = threading.Event()
 _rate_lock = threading.Lock()
 _rate_windows: dict[str, list[float]] = {}
 
@@ -169,6 +174,21 @@ async def http_exception_handler(request: Request, exc: HTTPException) -> JSONRe
     request_id = getattr(request.state, "request_id", str(uuid.uuid4()))
     detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
     message = detail.get("message", str(exc.detail))
+    # Keep the response deliberately small, but retain the structured details
+    # in the operational log.  This makes 401/422/409 reports diagnosable by
+    # request id without ever logging authorization headers or request bodies.
+    log_event(
+        LOGGER,
+        "http_error",
+        "Маршрут вернул ожидаемую HTTP-ошибку.",
+        level=logging.WARNING if exc.status_code >= 400 else logging.INFO,
+        request_id=request_id,
+        method=request.method,
+        path=request.url.path,
+        status_code=exc.status_code,
+        error_code=_stable_error_code(exc.detail, exc.status_code),
+        details=detail,
+    )
     return JSONResponse(
         status_code=exc.status_code,
         content={"error": {"code": _stable_error_code(exc.detail, exc.status_code), "message": message, "details": detail, "request_id": request_id}, "detail": message},
@@ -183,6 +203,17 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     # ``ctx.error``.  Normalize the details before handing them to Starlette's
     # JSON encoder; otherwise a normal 422 validation failure becomes a 500.
     details = json.loads(json.dumps(exc.errors(), ensure_ascii=False, default=str))
+    log_event(
+        LOGGER,
+        "request_validation_failed",
+        "Параметры HTTP-запроса не прошли проверку.",
+        level=logging.WARNING,
+        request_id=request_id,
+        method=request.method,
+        path=request.url.path,
+        status_code=422,
+        details=details,
+    )
     return JSONResponse(
         status_code=422,
         content={
@@ -200,7 +231,17 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
     request id in the body and server log is the support handle for diagnosis.
     """
     request_id = getattr(request.state, "request_id", str(uuid.uuid4()))
-    LOGGER.error("request_id=%s unhandled_exception", request_id, exc_info=(type(exc), exc, exc.__traceback__))
+    log_event(
+        LOGGER,
+        "api_unhandled_exception",
+        "Необработанная ошибка HTTP-запроса.",
+        level=logging.ERROR,
+        request_id=request_id,
+        method=request.method,
+        path=request.url.path,
+        exc_type=type(exc).__name__,
+        exception=str(exc),
+    )
     message = "Внутренняя ошибка сервиса."
     return JSONResponse(
         status_code=500,
@@ -220,12 +261,28 @@ async def request_context(request: Request, call_next):
     try:
         response = await call_next(request)
     except Exception:
-        LOGGER.exception("request_id=%s method=%s path=%s unhandled_exception", request_id, request.method, request.url.path)
+        log_event(
+            LOGGER,
+            "request_failed",
+            "Обработка HTTP-запроса завершилась исключением.",
+            level=logging.ERROR,
+            request_id=request_id,
+            method=request.method,
+            path=request.url.path,
+        )
         raise
     response.headers["X-Request-ID"] = request_id
-    LOGGER.info("request_id=%s method=%s path=%s status=%s duration_ms=%.1f",
-                request_id, request.method, request.url.path, response.status_code,
-                (time.monotonic() - started) * 1000)
+    log_event(
+        LOGGER,
+        "request_completed",
+        "HTTP-запрос обработан.",
+        level=logging.WARNING if response.status_code >= 400 else logging.INFO,
+        request_id=request_id,
+        method=request.method,
+        path=request.url.path,
+        status_code=response.status_code,
+        duration_ms=round((time.monotonic() - started) * 1000, 1),
+    )
     return response
 
 
@@ -241,7 +298,17 @@ async def optional_auth(request, call_next):
             request_id = getattr(request.state, "request_id", str(uuid.uuid4()))
             detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
             message = detail.get("message", str(exc.detail))
-            return JSONResponse(
+            log_event(
+                LOGGER,
+                "authorization_rejected",
+                "Запрос отклонён до выполнения маршрута: требуется действующая авторизация.",
+                level=logging.WARNING,
+                request_id=request_id,
+                method=request.method,
+                path=request.url.path,
+                status_code=exc.status_code,
+            )
+            response = JSONResponse(
                 status_code=exc.status_code,
                 content={
                     "error": {
@@ -254,6 +321,8 @@ async def optional_auth(request, call_next):
                 },
                 headers=exc.headers,
             )
+            response.headers["X-Request-ID"] = request_id
+            return response
     return await call_next(request)
 
 
@@ -273,7 +342,7 @@ async def request_rate_limit(request: Request, call_next):
             if len(window) >= MAX_REQUESTS_PER_MINUTE:
                 _rate_windows[key] = window
                 request_id = getattr(request.state, "request_id", str(uuid.uuid4()))
-                return JSONResponse(
+                response = JSONResponse(
                     status_code=429,
                     content={
                         "error": {
@@ -286,6 +355,8 @@ async def request_rate_limit(request: Request, call_next):
                     },
                     headers={"Retry-After": "60"},
                 )
+                response.headers["X-Request-ID"] = request_id
+                return response
             window.append(now_value)
             _rate_windows[key] = window
     return await call_next(request)
@@ -342,6 +413,7 @@ def worker_entry() -> None:
     def mark_started() -> None:
         global WORKER_STARTED
         WORKER_STARTED = True
+        log_event(LOGGER, "worker_started", "Фоновый обработчик готов к работе.", process_id=os.getpid())
 
     def recover_after_lease() -> None:
         # run_worker_loop invokes this only after it owns the process-wide
@@ -352,12 +424,18 @@ def worker_entry() -> None:
                 connection,
                 now_factory=now,
                 id_factory=uuid.uuid4,
+                recover_all_running=True,
             )
         if interrupted:
-            ids = ", ".join(interrupted)
-            print(f"[worker] В очередь возвращены задания после перезапуска: {ids}", flush=True)
+            log_event(
+                LOGGER,
+                "jobs_recovered_after_restart",
+                "Незавершённые задания возвращены в очередь после перезапуска.",
+                job_ids=interrupted,
+                recovered_count=len(interrupted),
+            )
         else:
-            print("[worker] Незавершённых заданий для восстановления нет.", flush=True)
+            log_event(LOGGER, "jobs_recovery_complete", "Незавершённых заданий для восстановления нет.", recovered_count=0)
 
     started = run_worker_loop(
         db_factory=db,
@@ -367,27 +445,45 @@ def worker_entry() -> None:
         now_factory=now,
         started_callback=mark_started,
         startup_recovery=recover_after_lease,
+        shutdown_event=WORKER_STOP_EVENT,
     )
     if not started:
         WORKER_STARTED = False
+        log_event(LOGGER, "worker_stopped", "Фоновый обработчик остановился.", level=logging.WARNING, process_id=os.getpid())
 
 
 @app.on_event("startup")
 def startup() -> None:
-    run_startup(
-        LifecycleDependencies(
-            upload_dir=UPLOAD_DIR,
-            db_factory=db,
-            init_db=init_db,
-            app_config=app_config,
-            now_factory=now,
-            password_hash=password_hash,
-            upgrade_schema=upgrade_schema,
-            save_result_revision=save_result_revision,
-            recover_interrupted_jobs=recover_interrupted_jobs,
-            worker_entry=worker_entry,
+    log_event(LOGGER, "application_startup_begin", "Запуск приложения.", process_id=os.getpid(), log_file=str(LOG_FILE))
+    WORKER_STOP_EVENT.clear()
+    try:
+        run_startup(
+            LifecycleDependencies(
+                upload_dir=UPLOAD_DIR,
+                db_factory=db,
+                init_db=init_db,
+                app_config=app_config,
+                now_factory=now,
+                password_hash=password_hash,
+                upgrade_schema=upgrade_schema,
+                save_result_revision=save_result_revision,
+                recover_interrupted_jobs=recover_interrupted_jobs,
+                worker_entry=worker_entry,
+            )
         )
-    )
+    except Exception as exc:
+        log_event(LOGGER, "application_startup_failed", "Запуск приложения завершился ошибкой.", level=logging.ERROR, process_id=os.getpid(), exception=str(exc))
+        raise
+    log_event(LOGGER, "application_startup_complete", "Приложение запущено.", process_id=os.getpid(), log_file=str(LOG_FILE))
+
+
+@app.on_event("shutdown")
+def shutdown() -> None:
+    """Record process shutdown; the daemon worker exits with the process."""
+    global WORKER_STARTED
+    WORKER_STARTED = False
+    WORKER_STOP_EVENT.set()
+    log_event(LOGGER, "application_shutdown", "Приложение остановлено.", process_id=os.getpid())
 
 
 def row_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -486,7 +582,15 @@ def _terminal_progress(job_id: str, *, processed_units: int, total_units: int,
 def update_job(job_id: str, *, stage: str, processed_units: int, total_units: int = 1) -> None:
     """Persist a small, user-visible progress checkpoint for the worker."""
     _set_job_progress(job_id, stage=stage, processed_units=processed_units, total_units=total_units)
-    LOGGER.info("job_id=%s stage=%s progress=%s/%s", job_id, stage, processed_units, total_units)
+    log_event(
+        LOGGER,
+        "job_progress",
+        "Изменён этап задания.",
+        job_id=job_id,
+        stage=stage,
+        processed_units=processed_units,
+        total_units=total_units,
+    )
 
 
 def model_heartbeat(job_id: str, stage: str) -> None:
@@ -496,6 +600,7 @@ def model_heartbeat(job_id: str, stage: str) -> None:
     # This makes a stop request observable while Qwen/Whisper/YAMNet is still
     # running instead of waiting for the next pipeline stage.
     check_cancellation(job_id)
+    log_event(LOGGER, "job_heartbeat", "Задание продолжает выполняться.", level=logging.DEBUG, job_id=job_id, stage=stage)
 
 
 def process_asset(job_id: str, analysis_id: str, asset_id: str) -> None:
@@ -515,6 +620,7 @@ def process_asset(job_id: str, analysis_id: str, asset_id: str) -> None:
             extract_frames=extract_analysis_frames,
             run_whisper=run_whisper_transcription,
             run_visual=run_qwen_visual,
+            run_synthesis=run_qwen_question,
             parse_visual_result=parse_qwen_visual_result,
             parse_freeform_events=parse_visual_events,
             run_yamnet=run_yamnet_events,
@@ -659,9 +765,26 @@ def health() -> dict[str, str]:
 
 
 @app.get("/api/v1/ready", tags=["Общее"], summary="Проверить готовность компонентов")
-def ready() -> JSONResponse:
+def ready(
+    probe: bool = Query(
+        False,
+        description="Выполнить отдельную bounded-проверку CLI, импортов и короткого реального inference каждого включённого runtime. При true требуется Bearer-токен администратора; по умолчанию модели не запускаются.",
+    ),
+    authorization: Optional[str] = Header(default=None, description="Bearer-токен администратора нужен только для probe=true."),
+) -> JSONResponse:
+    if probe:
+        require_admin(authorization if isinstance(authorization, str) else None)
     checks: dict[str, str] = {}
     settings = model_config()
+    manifest: dict[str, Any] = {}
+    try:
+        manifest_path = ROOT / "config" / "models.manifest.json"
+        if manifest_path.is_file():
+            loaded_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_manifest, dict):
+                manifest = loaded_manifest
+    except (OSError, json.JSONDecodeError):
+        manifest = {}
     worker_heartbeat: Optional[str] = None
     try:
         with db() as connection:
@@ -685,6 +808,11 @@ def ready() -> JSONResponse:
         storage_free_ok = False
     checks["storage"] = "ok" if storage_free_ok else "error"
     checks["storage_free_space"] = "ok" if storage_free_ok else "low_or_unavailable"
+    try:
+        log_ready = LOG_FILE.parent.is_dir() and os.access(LOG_FILE.parent, os.W_OK)
+    except OSError:
+        log_ready = False
+    checks["logging"] = "ok" if log_ready else "error"
     checks["ffmpeg"] = "ok" if shutil.which("ffmpeg") else "not_configured"
     checks["ffprobe"] = "ok" if shutil.which("ffprobe") else "not_configured"
     configured_mlx_bin = os.environ.get("MLX_VLM_BIN") or settings.get("visual_runtime_bin") or (ROOT / ".venv-mlx" / "bin" / "mlx_vlm.generate")
@@ -692,6 +820,102 @@ def ready() -> JSONResponse:
     if not mlx_bin_path.is_absolute():
         mlx_bin_path = ROOT / mlx_bin_path
     checks["model_runtime"] = "ok" if mlx_bin_path.is_file() and os.access(mlx_bin_path, os.X_OK) else "not_configured"
+
+    def run_runtime_probe(name: str, command: list[str]) -> None:
+        if not probe:
+            checks[name] = "not_run"
+            return
+        try:
+            result = subprocess.run(
+                command,
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            checks[name] = "ok" if result.returncode == 0 else "error"
+            if result.returncode != 0:
+                log_event(
+                    LOGGER,
+                    "runtime_probe_failed",
+                    "Проверка runtime завершилась ошибкой.",
+                    level=logging.WARNING,
+                    component=name,
+                    returncode=result.returncode,
+                    stderr=(result.stderr or "")[-1000:],
+                )
+        except (OSError, subprocess.SubprocessError):
+            checks[name] = "error"
+            log_event(
+                LOGGER,
+                "runtime_probe_unavailable",
+                "Не удалось запустить проверку runtime.",
+                level=logging.WARNING,
+                component=name,
+            )
+
+    def run_inference_probe(name: str, action: Callable[[], Any]) -> None:
+        """Run one bounded real inference only for an explicit readiness probe.
+
+        The normal readiness endpoint must stay cheap.  ``?probe=true`` is an
+        operator opt-in that proves the configured snapshot can actually load
+        and execute, rather than only proving that a binary or import exists.
+        """
+        if not probe:
+            checks[name] = "not_run"
+            return
+        try:
+            action()
+            checks[name] = "ok"
+        except Exception as exc:
+            checks[name] = "error"
+            log_event(
+                LOGGER,
+                "runtime_inference_probe_failed",
+                "Реальная проверка model runtime завершилась ошибкой.",
+                level=logging.WARNING,
+                component=name,
+                exception=str(exc),
+            )
+
+    run_runtime_probe("model_runtime_probe", [str(mlx_bin_path), "--help"])
+    visual_probe_settings = dict(settings)
+    try:
+        visual_probe_settings["question_timeout_seconds"] = min(float(settings.get("question_timeout_seconds", 300)), 60.0)
+        visual_probe_settings["question_max_tokens"] = min(int(settings.get("question_max_tokens", 512)), 32)
+    except (TypeError, ValueError):
+        visual_probe_settings["question_timeout_seconds"] = 60.0
+        visual_probe_settings["question_max_tokens"] = 32
+    run_inference_probe(
+        "model_inference_probe",
+        lambda: (
+            run_qwen_question(
+                "Ответь одним словом: готово.",
+                "Локальная проверка готовности модели.",
+                settings=visual_probe_settings,
+                mode="general",
+            )
+            or (_ for _ in ()).throw(RuntimeError("Qwen не вернул ответ."))
+        ),
+    )
+    visual_manifest = manifest.get("visual") if isinstance(manifest.get("visual"), dict) else {}
+    declared_visual_revision = str(settings.get("model_revision") or "")
+    manifest_visual_revision = str(visual_manifest.get("revision") or "")
+    declared_visual_id = str(settings.get("model") or "")
+    manifest_visual_id = str(visual_manifest.get("id") or "")
+    checks["model_snapshot"] = (
+        "ok" if declared_visual_id and declared_visual_revision
+        and manifest_visual_id == declared_visual_id
+        and manifest_visual_revision == declared_visual_revision
+        else "mismatch" if manifest_visual_id or manifest_visual_revision
+        else "not_configured"
+    )
+    checks["model_revision"] = (
+        "ok" if declared_visual_revision and manifest_visual_revision == declared_visual_revision
+        else "mismatch" if manifest_visual_revision and declared_visual_revision
+        else "not_configured"
+    )
     worker_alive = False
     if worker_heartbeat:
         try:
@@ -710,6 +934,26 @@ def ready() -> JSONResponse:
         candidate = Path(str(value or default))
         return candidate if candidate.is_absolute() else ROOT / candidate
 
+    def probe_audio_runtime() -> Path:
+        """Create a one-second local WAV used by the explicit audio probes."""
+        with tempfile.NamedTemporaryFile(prefix="runtime-probe-", suffix=".wav", delete=False) as audio_file:
+            audio_path = Path(audio_file.name)
+        try:
+            generated = subprocess.run(
+                ["ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", "1", str(audio_path)],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if generated.returncode != 0:
+                raise RuntimeError((generated.stderr or "ffmpeg probe failed")[-500:])
+            return audio_path
+        except Exception:
+            audio_path.unlink(missing_ok=True)
+            raise
+
     if settings.get("enable_transcription"):
         whisper_bin = configured_path(settings.get("whisper_bin"), ROOT / ".venv-mlx" / "bin" / "mlx_audio.stt.generate")
         whisper_model_value = str(settings.get("whisper_model") or "")
@@ -717,25 +961,135 @@ def ready() -> JSONResponse:
         whisper_model_ready = True
         if whisper_model_is_local:
             whisper_model_ready = configured_path(whisper_model_value, ROOT).is_dir()
+        speech_manifest = manifest.get("speech") if isinstance(manifest.get("speech"), dict) else {}
+        manifest_speech_path = speech_manifest.get("local_path")
+        if manifest_speech_path:
+            whisper_model_ready = whisper_model_ready and configured_path(manifest_speech_path, ROOT).is_dir()
         checks["transcription"] = "ok" if whisper_bin.is_file() and os.access(whisper_bin, os.X_OK) and whisper_model_ready else "not_configured"
+        configured_speech_revision = str(settings.get("whisper_model_revision") or "")
+        configured_speech_id = str(settings.get("whisper_model") or "")
+        checks["transcription_revision"] = (
+            "ok" if configured_speech_revision
+            and str(speech_manifest.get("revision") or "") == configured_speech_revision
+            and (not speech_manifest.get("id") or str(speech_manifest.get("id")) == configured_speech_id
+                 or Path(configured_speech_id).name == Path(str(speech_manifest.get("local_path") or "")).name)
+            else "mismatch" if speech_manifest.get("revision") and configured_speech_revision
+            else "not_configured"
+        )
+        run_runtime_probe("transcription_probe", [str(whisper_bin), "--help"])
+        transcription_probe_settings = dict(settings)
+        try:
+            transcription_probe_settings["whisper_timeout_seconds"] = min(float(settings.get("whisper_timeout_seconds", 900)), 60.0)
+            transcription_probe_settings["whisper_max_tokens"] = min(int(settings.get("whisper_max_tokens", 4096)), 128)
+        except (TypeError, ValueError):
+            transcription_probe_settings["whisper_timeout_seconds"] = 60.0
+            transcription_probe_settings["whisper_max_tokens"] = 128
+
+        def run_transcription_inference() -> None:
+            audio_path = probe_audio_runtime()
+            try:
+                run_whisper_transcription(str(audio_path), None, transcription_probe_settings, segments_out=[])
+            finally:
+                audio_path.unlink(missing_ok=True)
+
+        run_inference_probe("transcription_inference_probe", run_transcription_inference)
     else:
         checks["transcription"] = "disabled"
+        checks["transcription_revision"] = "disabled"
+        checks["transcription_probe"] = "disabled"
+        checks["transcription_inference_probe"] = "disabled"
     if settings.get("enable_embeddings"):
         embedding_python = configured_path(settings.get("embedding_python_bin"), ROOT / ".venv-mlx" / "bin" / "python")
         checks["embeddings"] = "ok" if embedding_python.is_file() and os.access(embedding_python, os.X_OK) else "not_configured"
+        run_runtime_probe("embeddings_probe", [str(embedding_python), "-c", "import transformers"])
+        embedding_probe_settings = dict(settings)
+        try:
+            embedding_probe_settings["embedding_timeout_seconds"] = min(float(settings.get("embedding_timeout_seconds", 600)), 90.0)
+        except (TypeError, ValueError):
+            embedding_probe_settings["embedding_timeout_seconds"] = 90.0
+        run_inference_probe(
+            "embeddings_inference_probe",
+            lambda: (
+                run_qwen_embeddings(["runtime readiness probe"], embedding_probe_settings)
+                or (_ for _ in ()).throw(RuntimeError("Qwen Embedding не вернул вектор."))
+            ),
+        )
+        embedding_manifest = manifest.get("embedding") if isinstance(manifest.get("embedding"), dict) else {}
+        configured_embedding_revision = str(settings.get("embedding_model_revision") or "")
+        configured_embedding_id = str(settings.get("embedding_model") or "")
+        try:
+            configured_embedding_dimension = int(settings.get("embedding_dimension") or 0)
+            manifest_embedding_dimension = int(embedding_manifest.get("dimension") or 0)
+        except (TypeError, ValueError):
+            configured_embedding_dimension = manifest_embedding_dimension = -1
+        checks["embedding_snapshot"] = (
+            "ok" if configured_embedding_id
+            and str(embedding_manifest.get("id") or "") == configured_embedding_id
+            and str(embedding_manifest.get("revision") or "") == configured_embedding_revision
+            and manifest_embedding_dimension == configured_embedding_dimension
+            else "mismatch" if embedding_manifest else "not_configured"
+        )
+        checks["embedding_revision"] = (
+            "ok" if configured_embedding_revision and str(embedding_manifest.get("revision") or "") == configured_embedding_revision
+            else "mismatch" if embedding_manifest.get("revision") and configured_embedding_revision
+            else "not_configured"
+        )
     else:
         checks["embeddings"] = "disabled"
+        checks["embedding_revision"] = "disabled"
+        checks["embeddings_probe"] = "disabled"
+        checks["embeddings_inference_probe"] = "disabled"
     if settings.get("enable_audio_events"):
         yamnet_python = configured_path(settings.get("yamnet_python_bin"), ROOT / ".venv-yamnet" / "bin" / "python")
         yamnet_model = configured_path(settings.get("audio_events_model"), ROOT / "data" / "models" / "yamnet")
+        audio_manifest = manifest.get("audio_events") if isinstance(manifest.get("audio_events"), dict) else {}
         checks["audio_events"] = "ok" if (
             yamnet_python.is_file() and os.access(yamnet_python, os.X_OK)
             and (yamnet_model / "saved_model.pb").is_file()
             and (yamnet_model / "assets" / "yamnet_class_map.csv").is_file()
         ) else "not_configured"
+        checks["audio_model_snapshot"] = (
+            "ok" if audio_manifest
+            and str(audio_manifest.get("id") or "") == str(settings.get("audio_events_model") or "")
+            and (not audio_manifest.get("local_path") or configured_path(audio_manifest["local_path"], ROOT).is_dir())
+            else "mismatch" if audio_manifest else "not_configured"
+        )
+        run_runtime_probe("audio_events_probe", [str(yamnet_python), "-c", "import tensorflow"])
+        audio_probe_settings = dict(settings)
+        try:
+            audio_probe_settings["yamnet_timeout_seconds"] = min(float(settings.get("yamnet_timeout_seconds", 300)), 90.0)
+        except (TypeError, ValueError):
+            audio_probe_settings["yamnet_timeout_seconds"] = 90.0
+
+        def run_audio_inference() -> None:
+            audio_path = probe_audio_runtime()
+            try:
+                run_yamnet_events(str(audio_path), audio_probe_settings)
+            finally:
+                audio_path.unlink(missing_ok=True)
+
+        run_inference_probe("audio_events_inference_probe", run_audio_inference)
     else:
         checks["audio_events"] = "disabled"
-    ready_status = all(value in {"ok", "disabled"} for value in checks.values())
+        checks["audio_model_snapshot"] = "disabled"
+        checks["audio_events_probe"] = "disabled"
+        checks["audio_events_inference_probe"] = "disabled"
+    # Expose two explicit roll-ups so operators can distinguish a broken
+    # service from an optional model that was intentionally disabled.  The
+    # individual checks remain available for diagnostics and are also used to
+    # calculate the HTTP status below.
+    infrastructure_keys = {
+        "database", "database_integrity", "storage", "storage_free_space",
+        "logging", "ffmpeg", "ffprobe", "worker",
+    }
+    profile_keys = set(checks) - infrastructure_keys
+    acceptable = {"ok", "disabled", "not_run"}
+    infrastructure_ready = all(checks.get(key) in acceptable for key in infrastructure_keys)
+    profile_ready = all(checks.get(key) in acceptable for key in profile_keys)
+    checks["infrastructure"] = "ok" if infrastructure_ready else "not_ready"
+    checks["analysis_profile"] = "ok" if profile_ready else "not_ready"
+    checks["probe_mode"] = "enabled" if probe else "not_run"
+    ready_status = infrastructure_ready and profile_ready
     body = {"status": "ready" if ready_status else "not_ready", "checks": checks}
     return JSONResponse(status_code=200 if ready_status else 503, content=body)
 
@@ -805,6 +1159,7 @@ app.include_router(build_access_router(AccessRouterDependencies(
     require_admin=require_admin,
     data_dir=DATA_DIR,
     project_root=ROOT,
+    log_file=LOG_FILE,
 )))
 app.include_router(build_streamer_router(StreamerRouterDependencies(
     db_factory=db,

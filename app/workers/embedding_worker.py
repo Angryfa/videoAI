@@ -18,14 +18,28 @@ from mlx_vlm.embedding_loader import load_embedding_model
 
 def main() -> int:
     if len(sys.argv) < 3:
-        print("usage: embedding_worker.py MODEL TEXT...", file=sys.stderr)
+        print("usage: embedding_worker.py MODEL [--revision REVISION] TEXT...", file=sys.stderr)
         return 2
     model_name = sys.argv[1]
-    texts = [text for text in sys.argv[2:] if text.strip()]
+    # The API captures the exact embedding revision in the job snapshot.  A
+    # pinned revision is mandatory for reproducible indexes; keep the old
+    # ``MODEL TEXT...`` form usable for local callers without a revision.
+    arguments = sys.argv[2:]
+    revision = ""
+    if arguments[:1] == ["--revision"]:
+        if len(arguments) < 2:
+            print("--revision requires a value", file=sys.stderr)
+            return 2
+        revision = arguments[1]
+        arguments = arguments[2:]
+    texts = [text for text in arguments if text.strip()]
     if not texts:
         print("[]")
         return 0
-    model_path = Path(snapshot_download(model_name, local_files_only=True))
+    download_kwargs = {"local_files_only": True}
+    if revision:
+        download_kwargs["revision"] = revision
+    model_path = Path(snapshot_download(model_name, **download_kwargs))
     tokenizer = AutoTokenizer.from_pretrained(str(model_path), local_files_only=True)
     encoded = tokenizer(texts, padding=True, truncation=True, max_length=8192, return_tensors="np")
     input_ids = mx.array(encoded["input_ids"])

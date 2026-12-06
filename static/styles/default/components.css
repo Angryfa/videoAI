@@ -2,6 +2,13 @@
 .answer-text { white-space: pre-wrap; }
 .answer-sources { margin-top: 16px; padding-top: 12px; border-top: 1px solid #e1e4e9; white-space: normal; }
 .answer-source { display: flex; align-items: flex-start; gap: 8px; margin-top: 8px; color: #4f5662; font-size: 13px; line-height: 1.4; }
+.answer-source-content { display: grid; min-width: 0; gap: 2px; flex: 1 1 auto; }
+.answer-source-content strong { color: #252a33; font-size: 13px; font-weight: 600; }
+.answer-source-content small { color: #64748b; font-size: 12px; line-height: 1.4; }
+.answer-source-action { flex: 0 0 auto; align-self: center; color: #252a33; font-size: 12px; font-weight: 600; }
+.answer-source-clickable:focus-visible { outline: 2px solid #8c939d; outline-offset: 2px; border-radius: 6px; }
+.answer-sources-empty { display: grid; gap: 5px; color: #64748b; font-size: 12px; }
+.answer-sources-empty strong { color: #252a33; font-size: 13px; }
 .source-badge { flex: 0 0 auto; min-width: 24px; padding: 2px 6px; border-radius: 999px; background: #e4e7ec; color: #252a33; font-size: 11px; font-weight: 700; text-align: center; }
 .admin-button { display: grid !important; width: 32px !important; height: 40px !important; min-width: 32px !important; min-height: 40px !important; place-items: center; margin: 0 4px 0 0 !important; padding: 0 !important; border: 0 !important; border-radius: 0 !important; background: transparent !important; color: #17181c !important; }
 .admin-button svg { width: 20px; height: 20px; fill: currentColor; }
@@ -61,6 +68,7 @@
 .question-setting > span, .question-setting > label > span { font-weight: 600; }
 .question-setting select { width: 100%; min-width: 0; margin: 0; padding: 9px 34px 9px 11px; border: 1px solid #cfd1d6; border-radius: 8px; background: #fff; color: #17181c; font: inherit; font-size: 14px; }
 .question-setting select:focus { border-color: #8c939d; outline: 2px solid rgba(140, 147, 157, .2); outline-offset: 1px; }
+.question-setting select:disabled { cursor: not-allowed; opacity: .58; background: #f0f1f3; color: #777b83; }
 .question-images-setting { grid-column: 1 / -1; }
 .question-images-setting label { display: grid; gap: 6px; }
 .question-images-setting select { min-height: 104px; padding: 5px 8px; border-radius: 8px; background: #fff; }
@@ -135,6 +143,7 @@ body.auth-view .auth-page { margin: 0 auto; }
 .conversation-item { position: relative; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; width: 100%; box-sizing: border-box; margin: 0; padding: 14px 48px 14px 16px; text-align: left; border: 1px solid #e1e4e9; border-radius: 10px; background: #fff; color: #17181c; overflow: hidden; transform: none !important; transition: none !important; }
 .conversation-item::after { content: '›'; position: absolute; top: 50%; right: 17px; color: #8a8f98; font-size: 25px; font-weight: 300; line-height: 1; transform: translateY(-53%); }
 .conversation-item strong { display: -webkit-box; max-width: 100%; overflow: hidden; color: #17181c; font-size: 14px; font-weight: 600; line-height: 1.4; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.conversation-item-preview { display: -webkit-box; max-width: 100%; overflow: hidden; color: #4f5662; font-size: 12px; line-height: 1.35; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .conversation-item small { color: #64748b; font-size: 12px; line-height: 1.35; }
 .conversation-item:hover, .conversation-item:focus-visible, .conversation-item:active { border-color: #b8bdc6; background: #fafbfc; box-shadow: none; outline: none; transform: none !important; }
 .conversation-transcript { display: grid; gap: 14px; margin-top: 20px; }
@@ -144,6 +153,8 @@ body.auth-view .auth-page { margin: 0 auto; }
 .conversation-question-text { margin: 8px 0 14px; white-space: pre-wrap; color: #17181c; font-weight: 600; }
 .conversation-message-answer { padding-top: 12px; border-top: 1px solid #edf0f3; }
 .conversation-message-answer > strong { display: block; margin-bottom: 7px; color: #64748b; font-size: 12px; }
+.conversation-quality { display: grid; gap: 3px; margin-top: 10px; padding: 8px 10px; border-left: 3px solid #cfd1d6; background: #f7f8fa; color: #4f5662; font-size: 12px; }
+.conversation-quality small { color: #747780; line-height: 1.4; }
 .conversation-pagination { display: flex; align-items: center; justify-content: center; gap: 12px; margin-top: 14px; }
 .conversation-pagination span { min-width: 90px; color: #64748b; text-align: center; font-size: 12px; }
 .knowledge-layout { display: grid; grid-template-columns: minmax(280px, .75fr) minmax(0, 1.25fr); gap: 20px; }

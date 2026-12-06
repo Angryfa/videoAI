@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
@@ -13,6 +14,10 @@ from fastapi import APIRouter, Header, HTTPException, Query
 from fastapi.responses import Response
 
 from app.schemas import KnowledgeCreate, KnowledgeUpdate, UUIDString
+from app.logging_config import log_event
+
+
+LOGGER = logging.getLogger("ai_video.knowledge_api")
 
 
 @dataclass(frozen=True)
@@ -110,6 +115,7 @@ def build_knowledge_router(deps: KnowledgeRouterDependencies) -> APIRouter:
             ).fetchone()["id"]
         response_payload = payload.model_dump()
         response_payload["author_id"] = author_id
+        log_event(LOGGER, "job_queued", "Индексация нового знания поставлена в очередь.", job_id=job_id, knowledge_id=item_id, job_type="index_update", target_type="knowledge")
         return {"id": item_id, "job_id": job_id, "status": "queued", **response_payload, "active": True, "revision": 1, "knowledge_revision": knowledge_revision, "created_at": timestamp, "updated_at": timestamp}
 
     @router.get("/api/v1/knowledge", tags=["Знания"], summary="Получить пользовательские знания")
@@ -214,6 +220,7 @@ def build_knowledge_router(deps: KnowledgeRouterDependencies) -> APIRouter:
         result["job_id"] = job_id
         result["status"] = "queued"
         result["knowledge_revision"] = knowledge_revision
+        log_event(LOGGER, "job_queued", "Переиндексация изменённого знания поставлена в очередь.", job_id=job_id, knowledge_id=item_id, job_type="index_update", target_type="knowledge")
         return result
 
     @router.delete("/api/v1/knowledge/{item_id}", status_code=204, tags=["Знания"], summary="Исключить знание из поиска")

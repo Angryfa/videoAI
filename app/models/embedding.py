@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 import math
 import subprocess
+import logging
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 from app.services.processes import run_process
+from app.logging_config import log_event
 
 ROOT = Path(__file__).resolve().parents[2]
+LOGGER = logging.getLogger("ai_video.model.embedding")
 
 
 def _expected_dimension(settings: dict[str, Any]) -> int:
@@ -54,14 +57,20 @@ def run_qwen_embeddings(
     worker = ROOT / "app" / "workers" / "embedding_worker.py"
     if not Path(python_bin).exists() or not worker.exists(): return None
     model = str(settings.get("embedding_model") or "Qwen/Qwen3-Embedding-0.6B")
+    revision = str(settings.get("embedding_model_revision") or "").strip()
+    worker_args = [python_bin, str(worker), model]
+    if revision:
+        worker_args.extend(["--revision", revision])
+    worker_args.extend(texts)
     try:
         result = run_process(
-            [python_bin, str(worker), model, *texts],
+            worker_args,
             timeout=float(settings.get("embedding_timeout_seconds", 600)),
             cancel_check=cancel_check,
         )
         if result.returncode != 0:
-            print(f"Qwen Embedding завершился с ошибкой: {result.stderr[-1200:]}", flush=True); return None
+            log_event(LOGGER, "embedding_runtime_failed", "Qwen Embedding завершился с ошибкой.", level=logging.ERROR, stderr=result.stderr[-1200:])
+            return None
         lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
         if not lines: return None
         vectors = _normalize_vectors(json.loads(lines[-1]), _expected_dimension(settings))
@@ -69,7 +78,8 @@ def run_qwen_embeddings(
             return None
         return vectors
     except (OSError, subprocess.TimeoutExpired, ValueError, IndexError, json.JSONDecodeError) as exc:
-        print(f"Qwen Embedding не запустился: {exc}", flush=True); return None
+        log_event(LOGGER, "embedding_runtime_unavailable", "Qwen Embedding не запустился.", level=logging.WARNING, exception=str(exc))
+        return None
 
 
 def run_qwen_embedding(

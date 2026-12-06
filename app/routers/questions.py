@@ -5,12 +5,17 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+import logging
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 from fastapi import APIRouter, Header, HTTPException
 
 from app.schemas import QuestionCreate, UUIDString
+from app.logging_config import log_event
+
+
+LOGGER = logging.getLogger("ai_video.question_api")
 
 
 @dataclass(frozen=True)
@@ -46,6 +51,12 @@ def build_question_router(deps: QuestionRouterDependencies) -> APIRouter:
         if cached is not None:
             return cached
         try:
+            effective_asset_ids = payload.scope.asset_ids if payload.scope else payload.asset_ids
+            if effective_asset_ids and payload.image_asset_ids:
+                raise HTTPException(
+                    422,
+                    "Нельзя одновременно выбирать видео и изображения для одного вопроса. Выберите один тип материалов.",
+                )
             deps.ensure_queue_capacity()
             question_id = str(uuid.uuid4())
             conversation_id = payload.conversation_id or str(uuid.uuid4())
@@ -102,11 +113,13 @@ def build_question_router(deps: QuestionRouterDependencies) -> APIRouter:
                 if scope_assets:
                     placeholders = ",".join("?" for _ in scope_assets)
                     asset_rows = connection.execute(
-                        "SELECT id, streamer_id FROM assets WHERE id IN (" + placeholders + ")",
+                        "SELECT id, media_type, streamer_id FROM assets WHERE id IN (" + placeholders + ")",
                         scope_assets,
                     ).fetchall()
                     if len(asset_rows) != len(set(scope_assets)):
                         raise HTTPException(422, "EMPTY_SCOPE: один или несколько материалов не найдены.")
+                    if any(not str(row["media_type"] or "").startswith("video/") for row in asset_rows):
+                        raise HTTPException(422, "asset_ids должны ссылаться только на загруженные видео.")
                     if scope_streamers:
                         allowed_streamers = set(scope_streamers)
                         mismatched = [
@@ -186,6 +199,15 @@ def build_question_router(deps: QuestionRouterDependencies) -> APIRouter:
                 "knowledge_revision": knowledge_revision,
             }
             deps.store_idempotent_response(idempotency_key, "/api/v1/questions", request_hash, response)
+            log_event(
+                LOGGER,
+                "job_queued",
+                "Вопрос поставлен в очередь.",
+                job_id=job_id,
+                question_id=question_id,
+                conversation_id=conversation_id,
+                job_type="question",
+            )
             return response
         except Exception:
             deps.release_idempotent_response(idempotency_key, "/api/v1/questions", request_hash)
@@ -235,7 +257,17 @@ def build_question_router(deps: QuestionRouterDependencies) -> APIRouter:
             cursor_params = (cursor_values[0], cursor_values[0], cursor_values[1])
         with deps.db_factory() as connection:
             rows = connection.execute(
-                "SELECT conversations.*, COUNT(questions.id) AS question_count FROM conversations LEFT JOIN questions ON questions.conversation_id = conversations.id" + cursor_sql + " GROUP BY conversations.id ORDER BY conversations.updated_at DESC, conversations.id DESC LIMIT ?",
+                """SELECT conversations.*, COUNT(questions.id) AS question_count,
+                          (SELECT q_last.question FROM questions q_last
+                           WHERE q_last.conversation_id = conversations.id
+                           ORDER BY q_last.created_at DESC, q_last.id DESC LIMIT 1) AS last_question,
+                          (SELECT q_last.status FROM questions q_last
+                           WHERE q_last.conversation_id = conversations.id
+                           ORDER BY q_last.created_at DESC, q_last.id DESC LIMIT 1) AS last_status,
+                          (SELECT COUNT(*) FROM questions q_source
+                           WHERE q_source.conversation_id = conversations.id
+                             AND COALESCE(q_source.sources, '[]') <> '[]') AS sourced_question_count
+                   FROM conversations LEFT JOIN questions ON questions.conversation_id = conversations.id""" + cursor_sql + " GROUP BY conversations.id ORDER BY conversations.updated_at DESC, conversations.id DESC LIMIT ?",
                 (*cursor_params, limit + 1),
             ).fetchall()
         has_next = len(rows) > limit
@@ -270,6 +302,7 @@ def build_question_router(deps: QuestionRouterDependencies) -> APIRouter:
             item["source_ids"] = json.loads(item["source_ids"] or "[]")
             item["image_asset_ids"] = json.loads(item.get("image_asset_ids") or "[]")
             item["sources"] = json.loads(item.get("sources") or "[]")
+            item["source_count"] = len(item["sources"])
             item["scope"] = json.loads(item.get("scope_json") or "{}")
             item.pop("scope_json", None)
             item["processing_config"] = json.loads(item.get("processing_config") or "{}")

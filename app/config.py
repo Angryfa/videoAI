@@ -29,6 +29,12 @@ def app_config() -> dict[str, Any]:
         "max_image_pixels": 20_000_000,
         "min_free_upload_bytes": 10 * 1024 * 1024,
         "backup_retention_days": 30,
+        # Operational logs are JSONL and rotate automatically. Keep the
+        # directory under data/ so it is never committed with source code.
+        "log_file": "data/logs/application.jsonl",
+        "log_level": "INFO",
+        "log_max_bytes": 10 * 1024 * 1024,
+        "log_backup_count": 5,
     }
     if APP_CONFIG_PATH.exists():
         try:
@@ -60,6 +66,7 @@ def model_config() -> dict[str, Any]:
         "enable_scene_change_frames": True,
         "scene_change_threshold": 0.30,
         "max_tokens": 2048,
+        "enable_summary_synthesis": True,
         # Approximate input context budget for question answering. The
         # adapter converts this token budget to a conservative character cap
         # before invoking the local runtime.
@@ -68,6 +75,7 @@ def model_config() -> dict[str, Any]:
         "timeout_seconds": 900,
         "enable_transcription": True,
         "whisper_model": "mlx-community/whisper-large-v3-turbo",
+        "whisper_model_revision": "a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb",
         "whisper_bin": str(ROOT / ".venv-mlx" / "bin" / "mlx_audio.stt.generate"),
         "whisper_language": "ru",
         "whisper_max_tokens": 4096,

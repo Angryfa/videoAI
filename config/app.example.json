@@ -9,6 +9,10 @@
   "max_image_pixels": 20000000,
   "min_free_upload_bytes": 10485760,
   "backup_retention_days": 30,
+  "log_file": "data/logs/application.jsonl",
+  "log_level": "INFO",
+  "log_max_bytes": 10485760,
+  "log_backup_count": 5,
   "admin_username": "Admin",
-  "admin_password": "change-me-before-start"
+  "admin_password": ""
 }

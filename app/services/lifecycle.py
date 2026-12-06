@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from app.security.auth import is_weak_password
+
 
 @dataclass(frozen=True)
 class LifecycleDependencies:
@@ -36,16 +38,7 @@ def ensure_configured_admin(deps: LifecycleDependencies) -> None:
     configured_password = os.environ.get("ADMIN_PASSWORD", settings.get("admin_password"))
     username = str(configured_username).strip() if configured_username is not None else ""
     password = str(configured_password) if configured_password is not None else ""
-    if password.strip().casefold() in {
-        "change-me-before-start",
-        "change_me_before_start",
-        "changeme",
-        "change-me",
-        "qwerty",
-        "password",
-        "12345678",
-        "admin",
-    }:
+    if is_weak_password(password):
         password = ""
     timestamp = deps.now_factory()
     with deps.db_factory() as connection:

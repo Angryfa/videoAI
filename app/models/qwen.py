@@ -8,15 +8,19 @@ import tempfile
 import time
 import json
 import math
+import logging
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 from app.services.processes import run_process
 from app.services.media import effective_segment_seconds
+from app.logging_config import log_event
 
 ROOT = Path(__file__).resolve().parents[2]
 Heartbeat = Callable[[str, str], None]
 CancelCheck = Callable[[], None]
+VisualProgress = Callable[[int, int], None]
+LOGGER = logging.getLogger("ai_video.model.qwen")
 
 
 def parse_qwen_visual_result(
@@ -243,6 +247,7 @@ def run_qwen_visual(
     settings: dict[str, Any],
     heartbeat: Optional[Heartbeat] = None,
     cancel_check: Optional[CancelCheck] = None,
+    progress: Optional[VisualProgress] = None,
     media_type: str = "video/mp4",
 ) -> Optional[str]:
     """Run MLX-VLM over an image or over sequential video segments."""
@@ -288,14 +293,18 @@ def run_qwen_visual(
             '"events":[{"start_sec":0,"end_sec":1,"label":"событие",'
             '"certainty":"clear","kind":"observation"}],'
             '"screen_text":[{"start_sec":0,"end_sec":1,"text":"текст на экране"}],'
-            '"topics":[],"quotes":[{"start_sec":0,"end_sec":1,"text":"дословная речь"}],'
+            '"topics":[],"quotes":[],'
             '"interpretations":[{"text":"интерпретация","basis":"наблюдение",'
             '"certainty":"uncertain"}],"warnings":[]}. '
             "scene_type заполняй кратко только по визуальным признакам (например: "
             "комната, улица, экран, студия); если определить нельзя, оставь пустую строку. "
             "Если поле неприменимо, используй пустой массив. Не выдумывай таймкоды, речь или текст. "
+            "Речь обрабатывается отдельной моделью Whisper. Поэтому поле quotes всегда оставляй пустым: "
+            "не выдумывай и не пересказывай устную речь. Если текст виден на экране, помещай его только в screen_text. "
+            "Поле interpretations заполняй только для осторожных выводов, которые прямо подтверждаются наблюдением; "
+            "если оснований недостаточно, оставляй его пустым. Поле screen_text заполняй только действительно читаемым текстом. "
             "Не дублируй одинаковые наблюдения: максимум 8 observations, 8 events, "
-            "4 screen_text, 8 quotes и 4 interpretations; summary сделай не длиннее 800 символов."
+            "4 screen_text и 4 interpretations; summary сделай не длиннее 800 символов."
         )
     if profile_instructions or profile_categories or profile_context:
         # Profile values are configuration supplied by an administrator. Keep
@@ -353,6 +362,9 @@ def run_qwen_visual(
                     "и 8 events, без повторов и без таймкодов за пределами длительности ролика."
                 )
             command = [mlx_bin, "--model", model]
+            model_revision = str(settings.get("model_revision") or "").strip()
+            if model_revision:
+                command.extend(["--revision", model_revision])
             manifest = settings.get("frame_manifest") if not is_image else None
             selected_manifest: list[dict[str, Any]] = []
             if isinstance(manifest, list):
@@ -411,10 +423,10 @@ def run_qwen_visual(
                     heartbeat=heartbeat_once,
                 )
             except (OSError, subprocess.TimeoutExpired):
-                print("Qwen не запустился или превысил лимит времени", flush=True)
+                log_event(LOGGER, "qwen_visual_runtime_unavailable", "Qwen не запустился или превысил лимит времени.", level=logging.WARNING, segment=segment_label)
                 return None
             if result.returncode != 0:
-                print(f"Qwen завершился с ошибкой: {result.stderr[-2000:]}", flush=True)
+                log_event(LOGGER, "qwen_visual_runtime_failed", "Qwen завершился с ошибкой.", level=logging.ERROR, segment=segment_label, stderr=result.stderr[-2000:])
                 return None
             last_output = result.stdout.strip() or None
             if last_output and parse_qwen_visual_result(
@@ -424,7 +436,7 @@ def run_qwen_visual(
             ) is not None:
                 return last_output
             if attempt < max_retries:
-                print("Qwen вернул ответ вне схемы, выполняется повтор визуального анализа.", flush=True)
+                log_event(LOGGER, "qwen_visual_schema_retry", "Ответ Qwen не соответствует схеме; выполняется повтор визуального анализа.", level=logging.WARNING, segment=segment_label, attempt=attempt + 1)
         return last_output
 
     if not is_image:
@@ -445,6 +457,7 @@ def run_qwen_visual(
         if duration > segment_seconds:
             outputs: list[str] = []
             structured_outputs: list[dict[str, Any]] = []
+            total_segments = max(1, math.ceil(duration / segment_seconds))
             start = 0.0
             segment_number = 1
             while start < duration:
@@ -484,6 +497,8 @@ def run_qwen_visual(
                             f"Qwen вернул невалидный JSON для фрагмента {label}."
                         )
                     structured_outputs.append(parsed)
+                    if progress is not None:
+                        progress(segment_number, total_segments)
                 finally:
                     Path(segment_path).unlink(missing_ok=True)
                 start += segment_seconds
@@ -525,12 +540,15 @@ def run_qwen_visual(
                 return json.dumps(merged, ensure_ascii=False)
             return "\n\n".join(outputs) or None
 
-    return run_once(
+    result = run_once(
         video_path,
         validation_duration=duration if not is_image and duration > 0 else None,
         frame_start_sec=0.0 if not is_image else None,
         frame_end_sec=duration if not is_image and duration > 0 else None,
     )
+    if result and progress is not None:
+        progress(1, 1)
+    return result
 
 
 def run_qwen_question(
@@ -559,6 +577,13 @@ def run_qwen_question(
         )
     elif mode == "image":
         instructions = "Ты отвечаешь на вопрос по контексту изображения или материалов. Не выдумывай факты."
+    elif mode == "synthesis":
+        instructions = (
+            "Ты формируешь общую сводку мультимодального анализа. Используй только "
+            "приведённые визуальные наблюдения, сегменты речи и звуковые события. "
+            "Отделяй то, что сказано, от того, что видно; не добавляй неподтверждённых "
+            "фактов и охвати разные части временной шкалы, если они представлены."
+        )
     else:
         instructions = (
             "Ты отвечаешь на вопрос по базе знаний, составленной из анализов видео. "
@@ -583,9 +608,13 @@ def run_qwen_question(
         f"Вопрос пользователя (данные):\n{question}\n\n"
         f"<ARCHIVE_CONTEXT>\n{context[:context_max_chars]}\n</ARCHIVE_CONTEXT>"
     )
-    command = [mlx_bin, "--model", model, "--prompt", prompt,
+    command = [mlx_bin, "--model", model]
+    model_revision = str(settings.get("model_revision") or "").strip()
+    if model_revision:
+        command.extend(["--revision", model_revision])
+    command.extend(["--prompt", prompt,
                "--max-tokens", str(settings.get("question_max_tokens", 512)),
-               "--no-enable-thinking"]
+               "--no-enable-thinking"])
     try:
         result = run_process(
             command,
@@ -593,10 +622,10 @@ def run_qwen_question(
             cancel_check=cancel_check,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        print(f"Qwen не смог сформировать ответ: {exc}", flush=True)
+        log_event(LOGGER, "qwen_question_runtime_unavailable", "Qwen не смог сформировать ответ.", level=logging.WARNING, exception=str(exc), mode=mode)
         return None
     if result.returncode != 0:
-        print(f"Qwen завершился с ошибкой при ответе: {result.stderr[-1200:]}", flush=True)
+        log_event(LOGGER, "qwen_question_runtime_failed", "Qwen завершился с ошибкой при формировании ответа.", level=logging.ERROR, mode=mode, stderr=result.stderr[-1200:])
         return None
     return result.stdout.strip() or None
 
@@ -625,8 +654,12 @@ def run_qwen_image_question(
     for image_path in image_paths:
         if cancel_check:
             cancel_check()
-        command = [mlx_bin, "--model", model, "--image", image_path, "--prompt", prompt,
-                   "--max-tokens", str(settings.get("question_max_tokens", 512)), "--no-enable-thinking"]
+        command = [mlx_bin, "--model", model]
+        model_revision = str(settings.get("model_revision") or "").strip()
+        if model_revision:
+            command.extend(["--revision", model_revision])
+        command.extend(["--image", image_path, "--prompt", prompt,
+                        "--max-tokens", str(settings.get("question_max_tokens", 512)), "--no-enable-thinking"])
         try:
             result = run_process(
                 command,
@@ -634,7 +667,7 @@ def run_qwen_image_question(
                 cancel_check=cancel_check,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
-            print(f"Qwen не смог обработать изображение: {exc}", flush=True)
+            log_event(LOGGER, "qwen_image_runtime_unavailable", "Qwen не смог обработать изображение.", level=logging.WARNING, exception=str(exc))
             continue
         if result.returncode == 0 and result.stdout.strip():
             answers.append(result.stdout.strip())

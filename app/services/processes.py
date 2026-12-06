@@ -12,8 +12,14 @@ import os
 import signal
 import subprocess
 import time
+import logging
 from collections.abc import Callable, Sequence
 from typing import Optional
+
+from app.logging_config import log_event
+
+
+LOGGER = logging.getLogger("ai_video.process")
 
 
 def _terminate_process(process: subprocess.Popen[str]) -> None:
@@ -86,6 +92,14 @@ def run_process(
     last_heartbeat = started
     try:
         process = subprocess.Popen([str(part) for part in command], **popen_kwargs)
+        log_event(
+            LOGGER,
+            "external_process_started",
+            "Запущен внешний процесс модели или медиатул.",
+            executable=str(command[0]) if command else "",
+            timeout_seconds=timeout,
+            cwd=cwd,
+        )
         while True:
             if cancel_check is not None:
                 cancel_check()
@@ -98,12 +112,48 @@ def run_process(
                 last_heartbeat = now
             try:
                 stdout, stderr = process.communicate(timeout=min(0.5, max(0.05, timeout - elapsed)))
-                return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
+                result = subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
+                log_event(
+                    LOGGER,
+                    "external_process_finished",
+                    "Внешний процесс завершён.",
+                    executable=str(command[0]) if command else "",
+                    returncode=process.returncode,
+                    duration_seconds=round(time.monotonic() - started, 3),
+                )
+                return result
             except subprocess.TimeoutExpired:
                 continue
-    except BaseException:
+    except BaseException as exc:
         if process is not None:
             _terminate_process(process)
+        exception_name = type(exc).__name__
+        # Cancellation is a normal lifecycle outcome, not a model failure.
+        # Keep it visible in the JSONL log, but do not turn an intentional
+        # stop into an ERROR that looks like a broken inference run.
+        is_cancelled = exception_name.casefold() in {"jobcancelled", "cancellederror"} or "cancel" in exception_name.casefold()
+        is_timeout = isinstance(exc, subprocess.TimeoutExpired)
+        if is_cancelled:
+            event = "external_process_cancelled"
+            message = "Внешний процесс остановлен по запросу отмены."
+            level = logging.INFO
+        elif is_timeout:
+            event = "external_process_timeout"
+            message = "Внешний процесс остановлен по тайм-ауту."
+            level = logging.WARNING
+        else:
+            event = "external_process_failed"
+            message = "Внешний процесс завершился с ошибкой."
+            level = logging.ERROR
+        log_event(
+            LOGGER,
+            event,
+            message,
+            level=level,
+            executable=str(command[0]) if command else "",
+            duration_seconds=round(time.monotonic() - started, 3),
+            exception_type=exception_name,
+        )
         raise
 
 

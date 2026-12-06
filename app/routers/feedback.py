@@ -6,6 +6,7 @@ import json
 import math
 import sqlite3
 import uuid
+import logging
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
@@ -13,6 +14,10 @@ from fastapi import APIRouter, Header, HTTPException, Query
 from fastapi.responses import Response
 
 from app.schemas import FeedbackCreate, UUIDString
+from app.logging_config import log_event
+
+
+LOGGER = logging.getLogger("ai_video.feedback_api")
 
 
 def _validated_interval(
@@ -178,11 +183,12 @@ def build_feedback_router(deps: FeedbackRouterDependencies) -> APIRouter:
                 _validated_interval(value, current, duration_sec=duration_sec)
                 connection.execute(
                     """UPDATE segments SET start_sec = ?, end_sec = ?, text = ?, language = ?,
-                       speaker_id = ?, evidence_kind = ?, review_status = 'corrected', revision = ?, updated_at = ?
+                       speaker_id = ?, evidence_kind = ?, source_segment_id = ?,
+                       review_status = 'corrected', revision = ?, updated_at = ?
                        WHERE id = ?""",
                     (value.get("start_sec"), value.get("end_sec"), value.get("text", ""),
                      value.get("language"), value.get("speaker_id"), value.get("evidence_kind", "speech"),
-                     next_revision, timestamp, target_id),
+                     value.get("source_segment_id"), next_revision, timestamp, target_id),
                 )
             elif target_type == "event":
                 _validated_interval(value, current, duration_sec=duration_sec)
@@ -293,8 +299,9 @@ def build_feedback_router(deps: FeedbackRouterDependencies) -> APIRouter:
                     )
                     connection.execute(
                         """UPDATE segments SET start_sec = ?, end_sec = ?, text = ?, language = ?,
-                           speaker_id = ?, evidence_kind = ?, review_status = 'corrected', revision = ?, updated_at = ?
-                           WHERE id = ?""",
+                               speaker_id = ?, evidence_kind = ?, source_segment_id = NULL,
+                               review_status = 'corrected', revision = ?, updated_at = ?
+                               WHERE id = ?""",
                         (start, end, text, corrected.get("language", target["language"]),
                          corrected.get("speaker_id", target["speaker_id"]),
                          corrected.get("evidence_kind", target["evidence_kind"]), next_revision, timestamp, payload.target_id),
@@ -394,6 +401,17 @@ def build_feedback_router(deps: FeedbackRouterDependencies) -> APIRouter:
         response = {"id": feedback_id, **payload.model_dump(), "author_id": author_id, "revision": next_revision, "status": "queued" if index_job_id else "completed", "created_at": timestamp}
         if index_job_id:
             response["job_id"] = index_job_id
+        log_event(
+            LOGGER,
+            "result_reviewed",
+            "Результат обработан действием обратной связи.",
+            feedback_id=feedback_id,
+            target_type=payload.target_type,
+            target_id=payload.target_id,
+            action=payload.action,
+            revision=next_revision,
+            index_job_id=index_job_id,
+        )
         return response
 
     @router.get("/api/v1/feedback", tags=["Обратная связь"], summary="Получить историю обратной связи")

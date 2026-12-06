@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Annotated, Any, Optional, Union
 from uuid import UUID
 
-from pydantic import AfterValidator, BaseModel, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 
 def _validate_uuid_string(value: str) -> str:
@@ -102,6 +102,33 @@ class LoginCreate(BaseModel):
     password: str
 
 
+class PasswordChange(BaseModel):
+    """Credentials used to rotate the current user's password."""
+
+    current_password: str = Field(min_length=1, max_length=200)
+    new_password: str = Field(min_length=12, max_length=200)
+
+
+class PasswordChangeResponse(BaseModel):
+    status: str
+
+
+class OperationalLogEntry(BaseModel):
+    """One safe structured event from the rotating operational journal."""
+
+    model_config = ConfigDict(extra="allow")
+    timestamp: str
+    level: str
+    logger: str
+    event: str
+    message: str
+
+
+class AdminLogsResponse(BaseModel):
+    items: list[OperationalLogEntry]
+    log_file: str
+
+
 class MediaTicketCreate(BaseModel):
     """Request a short-lived URL that can be used by a native media player.
 
@@ -148,19 +175,31 @@ class QuestionCreate(BaseModel):
     mode: str = Field(default="knowledge", pattern="^(knowledge|general)$")
     conversation_id: Optional[UUIDString] = None
     streamer_ids: list[UUIDString] = Field(default_factory=list, max_length=100)
-    asset_ids: list[UUIDString] = Field(default_factory=list, max_length=100)
+    asset_ids: list[UUIDString] = Field(
+        default_factory=list,
+        max_length=100,
+        description="UUID выбранных видео. Нельзя передавать одновременно с image_asset_ids.",
+    )
     scope: Optional[QuestionScope] = None
     profile_id: Optional[UUIDString] = None
-    image_asset_ids: list[UUIDString] = Field(default_factory=list, max_length=20)
+    image_asset_ids: list[UUIDString] = Field(
+        default_factory=list,
+        max_length=20,
+        description="UUID выбранных изображений. Нельзя передавать одновременно с asset_ids.",
+    )
 
 
 __all__ = [
     "AccessUpdate",
+    "AdminLogsResponse",
     "AnalysisCreate",
     "FeedbackCreate",
     "KnowledgeCreate",
     "KnowledgeUpdate",
     "LoginCreate",
+    "PasswordChange",
+    "PasswordChangeResponse",
+    "OperationalLogEntry",
     "ProfileCreate",
     "ProfileCategory",
     "ProfileUpdate",

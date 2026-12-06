@@ -7,6 +7,7 @@ import math
 import mimetypes
 import sqlite3
 import uuid
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -16,6 +17,10 @@ from fastapi.responses import FileResponse
 
 from app.schemas import AnalysisCreate, UUIDString
 from app.services.media import effective_segment_seconds
+from app.logging_config import log_event
+
+
+LOGGER = logging.getLogger("ai_video.analysis_api")
 
 
 @dataclass(frozen=True)
@@ -104,6 +109,16 @@ def build_analysis_router(deps: AnalysisRouterDependencies) -> APIRouter:
                 "processing_config": settings,
             }
             deps.store_idempotent_response(idempotency_key, "/api/v1/analyses", request_hash, response)
+            log_event(
+                LOGGER,
+                "job_queued",
+                "Задание анализа поставлено в очередь.",
+                job_id=job_id,
+                analysis_id=analysis_id,
+                asset_id=payload.asset_id,
+                profile_id=payload.profile_id,
+                job_type="analysis",
+            )
             return response
         except Exception:
             deps.release_idempotent_response(idempotency_key, "/api/v1/analyses", request_hash)
@@ -176,12 +191,14 @@ def build_analysis_router(deps: AnalysisRouterDependencies) -> APIRouter:
                 raise HTTPException(409, "Отменить можно только задание в очереди или выполняющееся задание.")
             if row["status"] == "running":
                 connection.execute("UPDATE jobs SET cancel_requested = 1, stage = 'cancellation_requested', updated_at = ? WHERE id = ?", (timestamp, job_id))
+                log_event(LOGGER, "job_cancel_requested", "Запрошена отмена выполняющегося задания.", job_id=job_id, job_type=row["type"])
                 return {"job_id": job_id, "status": "running", "cancel_requested": True}
             connection.execute("UPDATE jobs SET status = 'cancelled', stage = 'cancelled', finished_at = ?, updated_at = ? WHERE id = ?", (timestamp, timestamp, job_id))
             if row["analysis_id"]:
                 connection.execute("UPDATE analyses SET status = 'cancelled', updated_at = ? WHERE id = ?", (timestamp, row["analysis_id"]))
             if row["question_id"]:
                 connection.execute("UPDATE questions SET status = 'cancelled', updated_at = ? WHERE id = ?", (timestamp, row["question_id"]))
+        log_event(LOGGER, "job_cancelled", "Задание отменено до запуска worker-ом.", job_id=job_id, job_type=row["type"])
         return {"job_id": job_id, "status": "cancelled", "cancel_requested": False}
 
     @router.post("/api/v1/jobs/{job_id}/retry", status_code=202, tags=["Анализ"], summary="Повторить ошибочное задание")
@@ -292,6 +309,16 @@ def build_analysis_router(deps: AnalysisRouterDependencies) -> APIRouter:
                     if active:
                         return {"job_id": active["id"], "analysis_id": row["analysis_id"], "question_id": row["question_id"], "status": active["status"], "deduplicated": True}
                 raise
+        log_event(
+            LOGGER,
+            "job_retry_queued",
+            "Задание повторно поставлено в очередь.",
+            job_id=new_job_id,
+            previous_job_id=job_id,
+            analysis_id=row["analysis_id"],
+            question_id=row["question_id"],
+            job_type=row["type"],
+        )
         return {"job_id": new_job_id, "analysis_id": row["analysis_id"], "question_id": row["question_id"], "status": "queued"}
 
     @router.get("/api/v1/analyses", tags=["Анализ"], summary="Получить список заданий анализа")
@@ -411,21 +438,6 @@ def build_analysis_router(deps: AnalysisRouterDependencies) -> APIRouter:
             ).fetchone()
             if not source:
                 raise HTTPException(404, "Ревизия не найдена.")
-            active_index = connection.execute(
-                """SELECT id, status FROM jobs
-                   WHERE dedupe_key = ? AND status IN ('queued', 'running')
-                   ORDER BY created_at ASC, id ASC LIMIT 1""",
-                (f"index:analysis:{analysis_id}",),
-            ).fetchone()
-            if active_index:
-                return {
-                    "analysis_id": analysis_id,
-                    "status": "restored",
-                    "index_job_id": active_index["id"],
-                    "index_status": active_index["status"],
-                    "restored_from_revision": revision,
-                    "deduplicated": True,
-                }
             next_revision = int(analysis["revision"] or 1) + 1
             connection.execute(
                 """UPDATE analyses
@@ -435,6 +447,11 @@ def build_analysis_router(deps: AnalysisRouterDependencies) -> APIRouter:
                 (source["summary"], source["structured_result"], source["transcript"],
                  source["audio_events"], source["warnings"], next_revision, timestamp, analysis_id),
             )
+            # The current index describes the previous revision. Remove it
+            # before the rebuild so questions cannot cite stale evidence while
+            # restoration is waiting for the worker.
+            connection.execute("DELETE FROM analysis_embeddings WHERE analysis_id = ?", (analysis_id,))
+            connection.execute("DELETE FROM search_chunks WHERE analysis_id = ?", (analysis_id,))
             connection.execute(
                 """INSERT INTO analysis_revisions
                    (id, analysis_id, revision, summary, structured_result, transcript, audio_events,
@@ -443,6 +460,25 @@ def build_analysis_router(deps: AnalysisRouterDependencies) -> APIRouter:
                 (str(uuid.uuid4()), analysis_id, next_revision, source["summary"], source["structured_result"],
                  source["transcript"], source["audio_events"], source["warnings"], timestamp),
             )
+            active_index = connection.execute(
+                """SELECT id, status FROM jobs
+                   WHERE dedupe_key = ? AND status IN ('queued', 'running')
+                   ORDER BY created_at ASC, id ASC LIMIT 1""",
+                (f"index:analysis:{analysis_id}",),
+            ).fetchone()
+            if active_index:
+                current = connection.execute("SELECT summary, revision, review_status FROM analyses WHERE id = ?", (analysis_id,)).fetchone()
+                return {
+                    "analysis_id": analysis_id,
+                    "status": "restored",
+                    "index_job_id": active_index["id"],
+                    "index_status": active_index["status"],
+                    "restored_from_revision": revision,
+                    "revision": current["revision"],
+                    "review_status": current["review_status"],
+                    "summary": current["summary"],
+                    "deduplicated": True,
+                }
             connection.execute(
                 """INSERT INTO jobs
                    (id, type, dedupe_key, status, stage, progress, payload_json, attempt, created_at, updated_at)
@@ -473,17 +509,38 @@ def build_analysis_router(deps: AnalysisRouterDependencies) -> APIRouter:
             raise ValueError("unsupported evidence table")
         if not 1 <= limit <= 100:
             raise HTTPException(422, "Параметр limit должен быть от 1 до 100.")
+        # Evidence is consumed as a timeline in the UI.  Ordering by
+        # ``created_at`` made pages appear random because one analysis writes
+        # many rows in the same transaction.  Keep timed evidence first in
+        # chronological order and place global (untimed) interpretations at
+        # the end.  The cursor uses the same timeline key, so pagination does
+        # not skip or repeat rows when timestamps are equal.
+        timeline_column = "start_sec"
         cursor_values = deps.decode_cursor(cursor)
         conditions = ["analysis_id = ?"]
         params: list[Any] = [analysis_id]
         if cursor_values:
-            conditions.append("(created_at < ? OR (created_at = ? AND id < ?))")
-            params.extend([cursor_values[0], cursor_values[0], cursor_values[1]])
+            cursor_key, cursor_id = cursor_values
+            if cursor_key == "__null__":
+                conditions.append(f"{timeline_column} IS NULL AND id > ?")
+                params.append(cursor_id)
+            else:
+                try:
+                    float(cursor_key)
+                except (TypeError, ValueError) as exc:
+                    raise HTTPException(400, "Некорректный cursor для временной шкалы.") from exc
+                conditions.append(
+                    f"(({timeline_column} IS NOT NULL AND "
+                    f"({timeline_column} > ? OR ({timeline_column} = ? AND id > ?))) "
+                    f"OR {timeline_column} IS NULL)"
+                )
+                params.extend([cursor_key, cursor_key, cursor_id])
         with deps.db_factory() as connection:
             if not connection.execute("SELECT 1 FROM analyses WHERE id = ?", (analysis_id,)).fetchone():
                 raise HTTPException(404, "Анализ не найден.")
             rows = connection.execute(
-                f"SELECT * FROM {table} WHERE {' AND '.join(conditions)} ORDER BY created_at DESC, id DESC LIMIT ?",
+                f"SELECT * FROM {table} WHERE {' AND '.join(conditions)} "
+                f"ORDER BY {timeline_column} IS NULL ASC, {timeline_column} ASC, id ASC LIMIT ?",
                 (*params, limit + 1),
             ).fetchall()
         has_next = len(rows) > limit
@@ -497,7 +554,14 @@ def build_analysis_router(deps: AnalysisRouterDependencies) -> APIRouter:
                 except json.JSONDecodeError:
                     item["details"] = {}
             items.append(item)
-        next_cursor = deps.encode_cursor(items[-1]["created_at"], items[-1]["id"]) if has_next and items else None
+        if has_next and items:
+            last_key = items[-1].get(timeline_column)
+            next_cursor = deps.encode_cursor(
+                "__null__" if last_key is None else str(last_key),
+                items[-1]["id"],
+            )
+        else:
+            next_cursor = None
         return {"items": items, "next_cursor": next_cursor}
 
     @router.get("/api/v1/analyses/{analysis_id}/segments", tags=["Анализ"], summary="Получить сегменты анализа")
@@ -512,23 +576,35 @@ def build_analysis_router(deps: AnalysisRouterDependencies) -> APIRouter:
     def list_analysis_frames(analysis_id: UUIDString, limit: int = 20, cursor: Optional[str] = None) -> dict[str, Any]:
         if not 1 <= limit <= 100:
             raise HTTPException(422, "Параметр limit должен быть от 1 до 100.")
+        timeline_column = "timestamp_sec"
         cursor_values = deps.decode_cursor(cursor)
         conditions = ["analysis_id = ?"]
         params: list[Any] = [analysis_id]
         if cursor_values:
-            conditions.append("(created_at < ? OR (created_at = ? AND id < ?))")
-            params.extend([cursor_values[0], cursor_values[0], cursor_values[1]])
+            cursor_key, cursor_id = cursor_values
+            try:
+                float(cursor_key)
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(400, "Некорректный cursor для временной шкалы.") from exc
+            conditions.append(
+                f"({timeline_column} > ? OR ({timeline_column} = ? AND id > ?))"
+            )
+            params.extend([cursor_key, cursor_key, cursor_id])
         with deps.db_factory() as connection:
             if not connection.execute("SELECT 1 FROM analyses WHERE id = ?", (analysis_id,)).fetchone():
                 raise HTTPException(404, "Анализ не найден.")
             rows = connection.execute(
-                "SELECT * FROM frames WHERE " + " AND ".join(conditions) + " ORDER BY created_at DESC, id DESC LIMIT ?",
+                "SELECT * FROM frames WHERE " + " AND ".join(conditions)
+                + " ORDER BY timestamp_sec ASC, id ASC LIMIT ?",
                 (*params, limit + 1),
             ).fetchall()
         has_next = len(rows) > limit
         rows = rows[:limit]
         items = [deps.row_dict(row) for row in rows]
-        next_cursor = deps.encode_cursor(items[-1]["created_at"], items[-1]["id"]) if has_next and items else None
+        next_cursor = (
+            deps.encode_cursor(str(items[-1]["timestamp_sec"]), items[-1]["id"])
+            if has_next and items else None
+        )
         return {"items": items, "next_cursor": next_cursor}
 
     @router.get("/api/v1/analyses/{analysis_id}/frames/{frame_id}/content", tags=["Анализ"], summary="Получить изображение кадра")

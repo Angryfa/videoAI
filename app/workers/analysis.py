@@ -6,12 +6,17 @@ import json
 import math
 import sqlite3
 import uuid
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
 from app.services.media import effective_segment_seconds, frame_sampling_interval
+from app.logging_config import log_event
+
+
+LOGGER = logging.getLogger("ai_video.analysis_worker")
 
 
 @dataclass(frozen=True)
@@ -34,6 +39,10 @@ class AnalysisDependencies:
     normalize_audio_events: Callable[[Optional[list[dict[str, Any]]], dict[str, Any], Optional[float]], list[dict[str, Any]]]
     reindex_analysis: Callable[..., bool]
     cancelled_error: type[BaseException]
+    # Optional text-only model callback used for a cross-modal summary.  It is
+    # optional to keep small integrations/tests that only provide vision
+    # usable; the application wires the Qwen question adapter here.
+    run_synthesis: Optional[Callable[..., Optional[str]]] = None
 
 
 def _invoke_cancelable(function: Callable[..., Any], *args: Any, cancel_check: Callable[[], None], **kwargs: Any) -> Any:
@@ -41,6 +50,18 @@ def _invoke_cancelable(function: Callable[..., Any], *args: Any, cancel_check: C
     try:
         return function(*args, cancel_check=cancel_check, **kwargs)
     except TypeError as exc:
+        # Progress callbacks were added after the initial worker adapter. Keep
+        # older integrations and tests usable when their injected model
+        # function does not accept the optional callback yet.
+        if "progress" in str(exc) and "progress" in kwargs:
+            legacy_kwargs = dict(kwargs)
+            legacy_kwargs.pop("progress", None)
+            try:
+                return function(*args, cancel_check=cancel_check, **legacy_kwargs)
+            except TypeError as legacy_exc:
+                if "cancel_check" not in str(legacy_exc):
+                    raise
+                return function(*args, **legacy_kwargs)
         if "cancel_check" not in str(exc):
             raise
         return function(*args, **kwargs)
@@ -54,41 +75,115 @@ def _upsert_segments(
     timestamp: str,
     language: Optional[str],
 ) -> None:
-    """Replace a segment set while retaining IDs for matching ordinal slots."""
-    existing = connection.execute(
-        "SELECT id FROM segments WHERE analysis_id = ? AND kind = ? ORDER BY created_at ASC, id ASC",
-        (analysis_id, kind),
-    ).fetchall()
+    """Replace a segment set while retaining IDs for matching evidence.
+
+    Reprocessing can insert a segment at the beginning of a transcript.  An
+    ordinal-only match would then move every existing ID to a different piece
+    of speech.  Prefer the stable time interval and fall back to normalized
+    text for shifted intervals.
+    """
+    segment_columns = {row[1] for row in connection.execute("PRAGMA table_info(segments)").fetchall()}
+    has_source_segment_id = "source_segment_id" in segment_columns
+    existing_query = (
+        "SELECT id, start_sec, end_sec, text, source_segment_id FROM segments "
+        "WHERE analysis_id = ? AND kind = ? ORDER BY created_at ASC, id ASC"
+        if has_source_segment_id
+        else
+        "SELECT id, start_sec, end_sec, text FROM segments "
+        "WHERE analysis_id = ? AND kind = ? ORDER BY created_at ASC, id ASC"
+    )
+    existing = connection.execute(existing_query, (analysis_id, kind)).fetchall()
+    # An interval alone is not enough to prove identity: a rerun can keep the
+    # same timestamps while recognizing different speech. Reuse an ID only
+    # when the timeline key and normalized content agree.
+    by_identity: dict[tuple[Any, ...], list[sqlite3.Row]] = {}
+    by_text: dict[str, list[sqlite3.Row]] = {}
+    for row in existing:
+        by_identity.setdefault(
+            (
+                row["start_sec"], row["end_sec"], _normalized_text(row["text"]),
+                row["source_segment_id"] if has_source_segment_id else None,
+            ), []
+        ).append(row)
+        by_text.setdefault(_normalized_text(row["text"]), []).append(row)
+    used_ids: set[str] = set()
+
+    def take(mapping: dict[Any, list[sqlite3.Row]], key: Any) -> sqlite3.Row | None:
+        for row in mapping.get(key, []):
+            if row["id"] not in used_ids:
+                used_ids.add(row["id"])
+                return row
+        return None
+
     kept_ids: list[str] = []
     for index, value in enumerate(values):
-        segment_id = existing[index]["id"] if index < len(existing) else str(uuid.uuid4())
+        normalized_value = _normalized_text(value.get("text", ""))
+        row = take(
+            by_identity,
+            (
+                value.get("start_sec"), value.get("end_sec"), normalized_value,
+                value.get("source_segment_id") if has_source_segment_id else None,
+            ),
+        )
+        if row is None:
+            # Do not silently move an immutable source to a new interval.
+            # Text-only matching is safe only for legacy transcript rows that
+            # have no timestamps at all; a changed timed interval is a new
+            # evidence item and the old ID must remain historical.
+            if value.get("start_sec") is None and value.get("end_sec") is None:
+                row = take(by_text, normalized_value)
+        segment_id = row["id"] if row is not None else str(uuid.uuid4())
         kept_ids.append(segment_id)
+        source_segment_id = value.get("source_segment_id") if has_source_segment_id else None
         fields = (
             value.get("start_sec"), value.get("end_sec"), value.get("text", ""), language,
-            timestamp, segment_id, analysis_id,
+            source_segment_id, timestamp, segment_id, analysis_id,
         )
-        if index < len(existing):
-            connection.execute(
-                """UPDATE segments SET start_sec = ?, end_sec = ?, text = ?, language = ?, updated_at = ?
-                   WHERE id = ? AND analysis_id = ?""",
-                fields,
-            )
+        if row is not None:
+            if has_source_segment_id:
+                connection.execute(
+                    """UPDATE segments SET start_sec = ?, end_sec = ?, text = ?, language = ?,
+                              source_segment_id = ?, updated_at = ?
+                       WHERE id = ? AND analysis_id = ?""",
+                    fields,
+                )
+            else:
+                connection.execute(
+                    """UPDATE segments SET start_sec = ?, end_sec = ?, text = ?, language = ?, updated_at = ?
+                       WHERE id = ? AND analysis_id = ?""",
+                    (value.get("start_sec"), value.get("end_sec"), value.get("text", ""), language, timestamp, segment_id, analysis_id),
+                )
         else:
-            connection.execute(
-                """INSERT INTO segments
-                   (id, analysis_id, kind, start_sec, end_sec, text, language,
-                    speaker_id, evidence_kind, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'speech', ?, ?)""",
-                (segment_id, analysis_id, kind, value.get("start_sec"), value.get("end_sec"), value.get("text", ""), language, timestamp, timestamp),
-            )
+            if has_source_segment_id:
+                connection.execute(
+                    """INSERT INTO segments
+                       (id, analysis_id, kind, source_segment_id, start_sec, end_sec, text, language,
+                        speaker_id, evidence_kind, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'speech', ?, ?)""",
+                    (segment_id, analysis_id, kind, source_segment_id, value.get("start_sec"), value.get("end_sec"), value.get("text", ""), language, timestamp, timestamp),
+                )
+            else:
+                connection.execute(
+                    """INSERT INTO segments
+                       (id, analysis_id, kind, start_sec, end_sec, text, language,
+                        speaker_id, evidence_kind, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'speech', ?, ?)""",
+                    (segment_id, analysis_id, kind, value.get("start_sec"), value.get("end_sec"), value.get("text", ""), language, timestamp, timestamp),
+                )
     if kept_ids:
         placeholders = ",".join("?" for _ in kept_ids)
         connection.execute(
-            f"DELETE FROM segments WHERE analysis_id = ? AND kind = ? AND id NOT IN ({placeholders})",
-            (analysis_id, kind, *kept_ids),
+            f"""UPDATE segments SET review_status = 'superseded', updated_at = ?
+               WHERE analysis_id = ? AND kind = ? AND id NOT IN ({placeholders})
+                 AND review_status <> 'superseded'""",
+            (timestamp, analysis_id, kind, *kept_ids),
         )
     else:
-        connection.execute("DELETE FROM segments WHERE analysis_id = ? AND kind = ?", (analysis_id, kind))
+        connection.execute(
+            """UPDATE segments SET review_status = 'superseded', updated_at = ?
+               WHERE analysis_id = ? AND kind = ? AND review_status <> 'superseded'""",
+            (timestamp, analysis_id, kind),
+        )
 
 
 def _upsert_events(
@@ -100,20 +195,62 @@ def _upsert_events(
 ) -> None:
     """Replace one event family while retaining stable evidence IDs."""
     existing = connection.execute(
-        """SELECT id FROM events WHERE analysis_id = ? AND evidence_kind = ?
+        """SELECT id, category, label, start_sec, end_sec, score, details FROM events WHERE analysis_id = ? AND evidence_kind = ?
            ORDER BY created_at ASC, id ASC""",
         (analysis_id, evidence_kind),
     ).fetchall()
+    by_identity: dict[tuple[Any, Any, Any, str, Any, str], list[sqlite3.Row]] = {}
+    by_label: dict[tuple[Any, str, Any, str], list[sqlite3.Row]] = {}
+    for row in existing:
+        normalized_details = _normalized_details(row["details"])
+        by_identity.setdefault(
+            (
+                row["category"], row["start_sec"], row["end_sec"],
+                _normalized_text(row["label"]), row["score"], normalized_details,
+            ), []
+        ).append(row)
+        by_label.setdefault(
+            (row["category"], _normalized_text(row["label"]), row["score"], normalized_details),
+            [],
+        ).append(row)
+    used_ids: set[str] = set()
+
+    def take(mapping: dict[Any, list[sqlite3.Row]], key: Any) -> sqlite3.Row | None:
+        for row in mapping.get(key, []):
+            if row["id"] not in used_ids:
+                used_ids.add(row["id"])
+                return row
+        return None
+
     kept_ids: list[str] = []
-    for index, event in enumerate(values):
-        event_id = existing[index]["id"] if index < len(existing) else str(uuid.uuid4())
+    for event in values:
+        category = event.get("category", "visual")
+        label = event.get("label", "unknown")
+        normalized_label = _normalized_text(label)
+        row = take(
+            by_identity,
+            (
+                category, event.get("start_sec"), event.get("end_sec"), normalized_label,
+                event.get("score"), _normalized_details(event.get("details", "{}")),
+            ),
+        )
+        if row is None:
+            if event.get("start_sec") is None and event.get("end_sec") is None:
+                row = take(
+                    by_label,
+                    (
+                        category, normalized_label, event.get("score"),
+                        _normalized_details(event.get("details", "{}")),
+                    ),
+                )
+        event_id = row["id"] if row is not None else str(uuid.uuid4())
         kept_ids.append(event_id)
-        if index < len(existing):
+        if row is not None:
             connection.execute(
                 """UPDATE events SET category = ?, label = ?, start_sec = ?, end_sec = ?,
                    score = ?, details = ?, updated_at = ? WHERE id = ? AND analysis_id = ?""",
                 (
-                    event.get("category", "visual"), event.get("label", "unknown"),
+                    category, label,
                     event.get("start_sec"), event.get("end_sec"), event.get("score"),
                     event.get("details", "{}"), timestamp, event_id, analysis_id,
                 ),
@@ -125,7 +262,7 @@ def _upsert_events(
                     score, evidence_kind, details, created_at, updated_at)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
-                    event_id, analysis_id, event.get("category", "visual"), event.get("label", "unknown"),
+                    event_id, analysis_id, category, label,
                     event.get("start_sec"), event.get("end_sec"), event.get("score"), evidence_kind,
                     event.get("details", "{}"), timestamp, timestamp,
                 ),
@@ -133,11 +270,17 @@ def _upsert_events(
     if kept_ids:
         placeholders = ",".join("?" for _ in kept_ids)
         connection.execute(
-            f"DELETE FROM events WHERE analysis_id = ? AND evidence_kind = ? AND id NOT IN ({placeholders})",
-            (analysis_id, evidence_kind, *kept_ids),
+            f"""UPDATE events SET review_status = 'superseded', updated_at = ?
+               WHERE analysis_id = ? AND evidence_kind = ? AND id NOT IN ({placeholders})
+                 AND review_status <> 'superseded'""",
+            (timestamp, analysis_id, evidence_kind, *kept_ids),
         )
     else:
-        connection.execute("DELETE FROM events WHERE analysis_id = ? AND evidence_kind = ?", (analysis_id, evidence_kind))
+        connection.execute(
+            """UPDATE events SET review_status = 'superseded', updated_at = ?
+               WHERE analysis_id = ? AND evidence_kind = ? AND review_status <> 'superseded'""",
+            (timestamp, analysis_id, evidence_kind),
+        )
 
 
 def _normalized_text(value: Any) -> str:
@@ -145,12 +288,26 @@ def _normalized_text(value: Any) -> str:
     return " ".join(str(value or "").casefold().split())
 
 
+def _normalized_details(value: Any) -> str:
+    """Canonicalize event details before deciding whether evidence is unchanged."""
+    try:
+        parsed = value if isinstance(value, (dict, list)) else json.loads(str(value or "{}"))
+        return json.dumps(parsed, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return _normalized_text(value)
+
+
 def _verify_speech_quotes(
     quotes: list[dict[str, Any]],
     transcript: str,
     transcript_segments: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], int]:
-    """Keep only visual quotes that have a matching Whisper transcript basis."""
+    """Keep quotes whose text and interval come from Whisper evidence.
+
+    The visual model may suggest a plausible quote with an unrelated
+    timestamp.  When Whisper segments are available, the persisted interval
+    must come from the matching segment rather than from the model suggestion.
+    """
     speech_parts = [transcript]
     speech_parts.extend(str(item.get("text", "")) for item in transcript_segments)
     speech_text = _normalized_text(" ".join(speech_parts))
@@ -163,12 +320,44 @@ def _verify_speech_quotes(
         if not normalized or len(normalized) < 3 or normalized not in speech_text:
             rejected += 1
             continue
+        matching_segments = [
+            (index, segment)
+            for index, segment in enumerate(transcript_segments)
+            if normalized in _normalized_text(segment.get("text", ""))
+        ]
+        if transcript_segments and not matching_segments:
+            rejected += 1
+            continue
+        if matching_segments:
+            # A phrase can occur more than once.  Use the segment nearest to
+            # the model's suggestion as a hint, but always persist that
+            # segment's Whisper interval rather than trusting the suggestion.
+            suggested_start = quote.get("start_sec")
+            try:
+                suggested_start_value = float(suggested_start) if suggested_start is not None else None
+            except (TypeError, ValueError):
+                suggested_start_value = None
+            if suggested_start_value is not None:
+                matching_segments.sort(
+                    key=lambda pair: abs(float(pair[1].get("start_sec") or 0) - suggested_start_value)
+                )
+            source_segment_index, source_segment = matching_segments[0]
+            start_sec = source_segment.get("start_sec")
+            end_sec = source_segment.get("end_sec")
+        else:
+            # A plain Whisper transcript without timed segments cannot prove
+            # the interval suggested by the visual model.  Never persist a
+            # model-invented timestamp as speech evidence; the quote must be
+            # tied to one immutable ASR segment.
+            rejected += 1
+            continue
         verified.append({
-            "start_sec": quote.get("start_sec"),
-            "end_sec": quote.get("end_sec"),
+            "start_sec": start_sec,
+            "end_sec": end_sec,
             "text": text,
             "source": "whisper",
             "evidence_kind": "speech",
+            "source_segment_index": source_segment_index,
         })
     return verified, rejected
 
@@ -181,16 +370,58 @@ def _synthesize_multimodal_result(
     *,
     audio_available: bool,
     audio_enabled: bool,
+    summary_text: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Build a provenance-preserving synthesis result without inventing facts."""
+    """Build a provenance-preserving synthesis result.
+
+    ``summary_text`` is produced by a separate text-only synthesis call over
+    all persisted modalities.  If that optional call is unavailable, retain a
+    conservative fallback that explicitly labels speech instead of presenting
+    the visual-only summary as a complete account of the recording.
+    """
     result = dict(visual_result)
+    visual_summary = str(result.get("summary") or "").strip()
+    if summary_text and summary_text.strip():
+        result["summary"] = summary_text.strip()
+        synthesis_method = "qwen_multimodal_summary_v1"
+    else:
+        fallback_parts = [visual_summary]
+        if transcript:
+            fallback_parts.append("Речь в записи: " + transcript[:2000].strip())
+        result["summary"] = "\n\n".join(part for part in fallback_parts if part)
+        synthesis_method = "evidence_merge_fallback_v2"
     result["synthesis"] = {
-        "status": "completed",
-        "method": "evidence_merge_v1",
+        "status": "completed" if summary_text and summary_text.strip() else "partial",
+        "method": synthesis_method,
         "sources": ["qwen_visual", "whisper", "yamnet"],
+        "summary_source": "qwen_question" if summary_text and summary_text.strip() else "deterministic_fallback",
     }
+    visual_observations = list(result.get("observations", []))
+    visual_events = list(result.get("events", []))
+    visual_screen_text = list(result.get("screen_text", []))
+    visual_interpretations = list(result.get("interpretations", []))
+    visual_count = (
+        len(visual_observations)
+        + len(visual_events)
+        + len(visual_screen_text)
+        + len(visual_interpretations)
+    )
+    frame_sampling = result.get("frame_sampling")
+    persisted_frame_count = 0
+    if isinstance(frame_sampling, dict):
+        try:
+            persisted_frame_count = max(0, int(frame_sampling.get("persisted_frame_count") or 0))
+        except (TypeError, ValueError):
+            persisted_frame_count = 0
+    # A visual result can legitimately contain no structured events while
+    # still having a usable summary or persisted frames.  Expose that state
+    # explicitly so clients do not display a misleading "нет данных" label.
+    visual_available = bool(visual_summary or visual_count or persisted_frame_count)
     result["evidence"] = {
         "visual": {
+            "status": "available" if visual_available else "no_data",
+            "count": visual_count,
+            "frame_count": persisted_frame_count,
             "observations": list(result.get("observations", [])),
             "events": list(result.get("events", [])),
             "screen_text": list(result.get("screen_text", [])),
@@ -231,6 +462,7 @@ def process_asset(
     extract_analysis_frames = dependencies.extract_frames
     run_whisper_transcription = dependencies.run_whisper
     run_qwen_visual = dependencies.run_visual
+    run_qwen_synthesis = dependencies.run_synthesis
     parse_qwen_visual_result = dependencies.parse_visual_result
     parse_freeform_events = dependencies.parse_freeform_events
     run_yamnet_events = dependencies.run_yamnet
@@ -472,6 +704,25 @@ def process_asset(
             current_stage = "vision"
             update_job(job_id, stage="vision", processed_units=3, total_units=total_units)
             check_cancellation(job_id)
+
+            def visual_progress(completed_segments: int, total_segments: int) -> None:
+                """Expose progress from the model's per-segment video loop."""
+                try:
+                    completed = max(0, int(completed_segments))
+                except (TypeError, ValueError):
+                    completed = 0
+                try:
+                    reported_total = max(1, int(total_segments))
+                except (TypeError, ValueError):
+                    reported_total = segment_count
+                completed = min(completed, reported_total, segment_count)
+                update_job(
+                    job_id,
+                    stage="vision",
+                    processed_units=3 + completed,
+                    total_units=total_units,
+                )
+
             visual_result = _invoke_cancelable(
                 run_qwen_visual,
                 video_path,
@@ -482,6 +733,7 @@ def process_asset(
                 settings=visual_settings,
                 heartbeat=model_heartbeat,
                 cancel_check=lambda: check_cancellation(job_id),
+                progress=visual_progress,
                 media_type=media_type,
             )
             if visual_result is None:
@@ -593,9 +845,9 @@ def process_asset(
                     mark_stage("audio_events", "not_applicable", "disabled")
             else:
                 mark_stage("audio_events", "not_applicable", "not_video")
-        # Synthesis is deliberately deterministic: it combines only persisted
-        # outputs and records their provenance.  It must not turn visual model
-        # guesses into speech or silently discard a failed source.
+        # First verify visual quote claims against Whisper intervals.  The
+        # following synthesis step may then summarize all modalities, while
+        # preserving each raw evidence collection and its provenance.
         verified_quotes, rejected_quotes = _verify_speech_quotes(
             quote_segments,
             transcript,
@@ -603,13 +855,74 @@ def process_asset(
         )
         if rejected_quotes:
             warnings.append(
-                f"Исключено неподтверждённых речевых цитат: {rejected_quotes}. "
-                "У них не найдено совпадение в транскрипции Whisper."
+                f"Неподтверждённые речевые цитаты удалены: {rejected_quotes}. "
+                "Цитаты сохраняются только при точном совпадении с транскрипцией Whisper."
             )
         structured_result["quotes"] = verified_quotes
         quote_segments = verified_quotes
         update_job(job_id, stage="synthesis", processed_units=4 + segment_count, total_units=total_units)
         check_cancellation(job_id)
+        synthesis_summary: Optional[str] = None
+        if run_qwen_synthesis is not None and processing_settings.get("enable_summary_synthesis", True):
+            visual_summary = str(structured_result.get("summary") or "").strip()
+
+            def sample_for_coverage(values: list[str], limit: int) -> list[str]:
+                """Keep beginning, middle and end when a modality is long."""
+                if len(values) <= limit:
+                    return values
+                indexes = {0, len(values) // 2, len(values) - 1}
+                for position in range(limit):
+                    indexes.add(round(position * (len(values) - 1) / max(1, limit - 1)))
+                ordered = sorted(indexes)
+                if len(ordered) > limit:
+                    ordered = ordered[: max(1, limit - 1)] + [ordered[-1]]
+                return [values[index] for index in ordered]
+
+            visual_facts = []
+            for field in ("observations", "events", "screen_text", "interpretations"):
+                for item in structured_result.get(field, []):
+                    if not isinstance(item, dict):
+                        continue
+                    text_value = item.get("text") or item.get("label")
+                    if text_value:
+                        start = item.get("start_sec")
+                        end = item.get("end_sec")
+                        interval = f" ({start}–{end} сек)" if start is not None and end is not None else ""
+                        visual_facts.append(f"{field}{interval}: {text_value}")
+            speech_facts = sample_for_coverage([
+                f"{item.get('start_sec', '?')}–{item.get('end_sec', '?')} сек: {item.get('text', '')}"
+                for item in transcript_segments if item.get("text")
+            ], 80)
+            if not speech_facts and transcript.strip():
+                speech_facts = [f"полная транскрипция: {transcript.strip()[:12000]}"]
+            visual_facts = sample_for_coverage(visual_facts, 60)
+            audio_facts = sample_for_coverage([
+                f"{item.get('label', '')} ({item.get('score') or 0})"
+                for item in audio_events if item.get("label")
+            ], 60)
+            synthesis_context = (
+                "Визуальная сводка:\n" + visual_summary +
+                "\n\nВизуальные факты:\n" + "\n".join(visual_facts) +
+                "\n\nРечь по сегментам:\n" + "\n".join(speech_facts) +
+                "\n\nЗвуковые события:\n" + ", ".join(audio_facts)
+            )
+            synthesis_question = (
+                "Составь единую содержательную сводку этого видео по всем приведённым данным. "
+                "Покрой начало, середину и конец записи, если такие фрагменты есть. "
+                "Не смешивай речь с визуальными наблюдениями, не выдумывай факты и не "
+                "упоминай внутренние названия полей. Верни только готовый текст сводки на русском языке."
+            )
+            try:
+                synthesis_summary = _invoke_cancelable(
+                    run_qwen_synthesis,
+                    synthesis_question,
+                    synthesis_context,
+                    settings=processing_settings,
+                    mode="synthesis",
+                    cancel_check=lambda: check_cancellation(job_id),
+                )
+            except Exception as exc:
+                warnings.append(f"Общая сводка не сформирована: {exc}")
         structured_result = _synthesize_multimodal_result(
             structured_result,
             transcript,
@@ -617,8 +930,14 @@ def process_asset(
             audio_events,
             audio_available=bool(asset["has_audio"]),
             audio_enabled=bool(processing_settings.get("enable_audio_events", False)),
+            summary_text=synthesis_summary,
         )
-        mark_stage("synthesis", "success", "evidence_merged")
+        summary = str(structured_result.get("summary") or summary)
+        mark_stage(
+            "synthesis",
+            "success",
+            "summary_ready" if synthesis_summary else "evidence_merged_fallback",
+        )
         structured_result["stage_results"] = stage_results
         current_stage = "indexing"
         update_job(job_id, stage="indexing", processed_units=5 + segment_count, total_units=total_units)
@@ -628,6 +947,23 @@ def process_asset(
             language = str(settings.get("whisper_language", "ru")) if media_type.startswith("video/") else None
             transcript_rows = transcript_segments or ([{"text": transcript, "start_sec": None, "end_sec": None}] if transcript else [])
             _upsert_segments(connection, analysis_id, "transcript", transcript_rows, timestamp, language)
+            transcript_ids = connection.execute(
+                """SELECT id, start_sec, end_sec, text FROM segments
+                   WHERE analysis_id = ? AND kind = 'transcript'
+                     AND review_status <> 'superseded'
+                   ORDER BY start_sec ASC, id ASC""",
+                (analysis_id,),
+            ).fetchall()
+            # Resolve the verifier's Whisper index to the immutable persisted
+            # transcript ID. The quote interval and its exact speech source
+            # now travel together through API, search and export.
+            for quote in quote_segments:
+                index = quote.pop("source_segment_index", None)
+                if index is not None:
+                    try:
+                        quote["source_segment_id"] = transcript_ids[int(index)]["id"]
+                    except (IndexError, TypeError, ValueError):
+                        quote["source_segment_id"] = None
             _upsert_segments(connection, analysis_id, "quote", quote_segments, timestamp, language)
 
             audio_rows: list[dict[str, Any]] = []
@@ -753,6 +1089,7 @@ def process_asset(
                 "UPDATE jobs SET status = 'completed', stage = 'completed', progress = ?, finished_at = ?, updated_at = ? WHERE id = ?",
                 (progress_json, finished_at, finished_at, job_id),
             )
+        log_event(LOGGER, "job_completed", "Анализ материала завершён.", job_id=job_id, analysis_id=analysis_id, asset_id=asset_id, job_type="analysis")
     except JobCancelled:
         timestamp = now()
         mark_stage(current_stage, "cancelled", "cancelled")
@@ -776,6 +1113,7 @@ def process_asset(
                 "UPDATE jobs SET status = 'cancelled', stage = 'cancelled', progress = ?, finished_at = ?, updated_at = ? WHERE id = ?",
                 (progress_json, finished_at, finished_at, job_id),
             )
+        log_event(LOGGER, "job_cancelled", "Анализ материала отменён.", job_id=job_id, analysis_id=analysis_id, asset_id=asset_id, job_type="analysis")
     except Exception as exc:
         timestamp = now()
         error = str(exc)[:2000]
@@ -801,6 +1139,7 @@ def process_asset(
                 "UPDATE jobs SET status = 'failed', stage = 'failed', progress = ?, error = ?, finished_at = ?, updated_at = ? WHERE id = ?",
                 (progress_json, error, finished_at, finished_at, job_id),
             )
+        log_event(LOGGER, "job_failed", "Анализ материала завершился ошибкой.", level=logging.ERROR, job_id=job_id, analysis_id=analysis_id, asset_id=asset_id, job_type="analysis", stage=current_stage, exception=error)
 
 
 __all__ = ["AnalysisDependencies", "process_asset"]

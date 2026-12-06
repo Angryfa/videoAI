@@ -17,6 +17,17 @@ from fastapi import HTTPException
 
 ConnectionFactory = Callable[[], sqlite3.Connection]
 
+COMMON_WEAK_PASSWORDS = frozenset({
+    "change-me-before-start", "change_me_before_start", "changeme",
+    "change-me", "qwerty", "password", "12345678", "admin",
+})
+
+
+def is_weak_password(password: str, *, minimum_length: int = 12) -> bool:
+    """Reject sample credentials and passwords that are too short for bootstrap."""
+    normalized = str(password or "").strip().casefold()
+    return len(str(password or "")) < minimum_length or normalized in COMMON_WEAK_PASSWORDS
+
 
 def password_hash(password: str, salt: Optional[bytes] = None) -> str:
     salt = salt or secrets.token_bytes(16)
