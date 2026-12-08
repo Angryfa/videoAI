@@ -19,6 +19,7 @@ from app.services.processes import run_process
 
 IMAGE_TYPES = {"image/jpeg", "image/png"}
 MAX_IMAGE_PIXELS = 20_000_000
+VIDEO_SEGMENT_TAIL_EPSILON_SECONDS = 0.1
 DbFactory = Callable[[], sqlite3.Connection]
 Clock = Callable[[], str]
 
@@ -41,6 +42,49 @@ def effective_segment_seconds(settings: Optional[dict[str, Any]] = None) -> floa
     interval = configured_frame_interval(settings)
     max_per_segment = max(1, int(settings.get("max_frames_per_segment", 24)))
     return min(configured, interval * max_per_segment)
+
+
+def video_segment_ranges(
+    duration: float,
+    segment_seconds: float,
+    overlap_seconds: float = 0.0,
+) -> list[tuple[float, float]]:
+    """Return non-empty video ranges, avoiding a rounding-only tail.
+
+    Media containers often report a duration a few milliseconds longer than
+    the last seekable frame.  A naive ``while start < duration`` loop then
+    submits a zero-length final fragment (for example ``600.0–600.0``).
+    Ranges already covered by the preceding overlap are not emitted again.
+    """
+    try:
+        duration_value = max(0.0, float(duration))
+        segment_value = max(1.0, float(segment_seconds))
+        overlap_value = max(0.0, min(float(overlap_seconds), segment_value - 0.1))
+    except (TypeError, ValueError):
+        return []
+    if not math.isfinite(duration_value) or not math.isfinite(segment_value):
+        return []
+
+    ranges: list[tuple[float, float]] = []
+    start = 0.0
+    epsilon = VIDEO_SEGMENT_TAIL_EPSILON_SECONDS
+    while start < duration_value - epsilon:
+        remaining = duration_value - start
+        if remaining <= epsilon:
+            break
+        end = min(start + segment_value + overlap_value, duration_value)
+        if end - start <= epsilon:
+            break
+        ranges.append((start, end))
+        if end >= duration_value - epsilon:
+            break
+        start += segment_value
+    return ranges
+
+
+def video_segment_count(duration: float, segment_seconds: float, overlap_seconds: float = 0.0) -> int:
+    """Return the number of actual, non-empty ranges used for a video."""
+    return max(1, len(video_segment_ranges(duration, segment_seconds, overlap_seconds)))
 
 
 def frame_sampling_interval(settings: Optional[dict[str, Any]] = None) -> float:

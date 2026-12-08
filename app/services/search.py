@@ -786,22 +786,31 @@ def collect_question_sources(
                 "source_segment_id": item["source_segment_id"],
             })
         analysis_sources[analysis_id] = current_sources
-    # Keep the source budget fair across materials.  A 20-minute analysis can
-    # have hundreds of rows; it must not consume all 50/500 citation slots
-    # before the next selected recording is represented.
+    # Retrieval already ranks both lists within the requested access scope.
+    # Alternate knowledge and material evidence *before* applying the budget;
+    # otherwise long videos silently evict every user-provided fact. Material
+    # evidence remains round-robin across analyses, as above.
+    material_sources: list[dict[str, Any]] = []
     while any(analysis_sources.values()):
         for analysis in matches:
             queue = analysis_sources.get(analysis["id"], [])
             if queue:
-                sources.append(queue.pop(0))
-    for item in knowledge_matches:
-        sources.append({
-            "kind": "knowledge", "knowledge_id": item["id"], "revision": item["revision"],
-            "excerpt": (item["text"] or "")[:800], "source": item["source"], "review_status": "unreviewed",
-        })
+                material_sources.append(queue.pop(0))
+    knowledge_sources = [{
+        "kind": "knowledge", "knowledge_id": item["id"], "revision": item["revision"],
+        "excerpt": (item["text"] or "")[:800], "source": item["source"], "review_status": "unreviewed",
+    } for item in knowledge_matches]
+    limit = max(1, int(max_sources))
+    for index in range(max(len(knowledge_sources), len(material_sources))):
+        for queue in (knowledge_sources, material_sources):
+            if index < len(queue) and len(sources) < limit:
+                sources.append(queue[index])
+        if len(sources) >= limit:
+            break
     for index, source in enumerate(sources, start=1):
         source["id"] = f"S{index}"
-    return sources[:max(1, int(max_sources))]
+    return sources
+
 
 
 __all__ = [

@@ -737,12 +737,14 @@ def collect_question_sources(
     knowledge_matches: list[sqlite3.Row],
     *,
     max_sources: int = 50,
+    question: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     return _collect_question_sources(
         matches,
         knowledge_matches,
         _search_dependencies(),
         max_sources=max_sources,
+        question=question,
     )
 
 

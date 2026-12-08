@@ -1,0 +1,11 @@
+{
+  "auth_required": true,
+  "design": "v1.0",
+  "max_active_jobs": 8,
+  "max_video_bytes": 524288000,
+  "max_image_bytes": 20971520,
+  "max_video_duration_seconds": 1200,
+  "max_image_pixels": 20000000,
+  "admin_username": "Admin",
+  "admin_password": "qwerty"
+}

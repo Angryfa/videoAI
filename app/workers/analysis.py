@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 import sqlite3
 import uuid
 import logging
@@ -12,8 +11,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-from app.services.media import effective_segment_seconds, frame_sampling_interval
+from app.services.media import effective_segment_seconds, frame_sampling_interval, video_segment_count
 from app.logging_config import log_event
+from app.services.synthesis import summarize_all_evidence
 
 
 LOGGER = logging.getLogger("ai_video.analysis_worker")
@@ -511,7 +511,15 @@ def process_asset(
             processing_settings = model_config()
         configured_segment_seconds = max(1.0, float(processing_settings.get("segment_seconds", 30)))
         segment_seconds = effective_segment_seconds(processing_settings)
-        segment_count = max(1, math.ceil(float(asset["duration_sec"] or 0) / segment_seconds)) if media_type.startswith("video/") else 1
+        segment_count = (
+            video_segment_count(
+                float(asset["duration_sec"] or 0),
+                segment_seconds,
+                float(processing_settings.get("segment_overlap_seconds", 2)),
+            )
+            if media_type.startswith("video/")
+            else 1
+        )
         visual_settings = dict(processing_settings)
         if media_type.startswith("video/"):
             effective_frame_interval = frame_sampling_interval(processing_settings)
@@ -860,69 +868,26 @@ def process_asset(
             )
         structured_result["quotes"] = verified_quotes
         quote_segments = verified_quotes
+        current_stage = "synthesis"
         update_job(job_id, stage="synthesis", processed_units=4 + segment_count, total_units=total_units)
         check_cancellation(job_id)
         synthesis_summary: Optional[str] = None
+        synthesis_audit: Optional[dict[str, Any]] = None
         if run_qwen_synthesis is not None and processing_settings.get("enable_summary_synthesis", True):
-            visual_summary = str(structured_result.get("summary") or "").strip()
-
-            def sample_for_coverage(values: list[str], limit: int) -> list[str]:
-                """Keep beginning, middle and end when a modality is long."""
-                if len(values) <= limit:
-                    return values
-                indexes = {0, len(values) // 2, len(values) - 1}
-                for position in range(limit):
-                    indexes.add(round(position * (len(values) - 1) / max(1, limit - 1)))
-                ordered = sorted(indexes)
-                if len(ordered) > limit:
-                    ordered = ordered[: max(1, limit - 1)] + [ordered[-1]]
-                return [values[index] for index in ordered]
-
-            visual_facts = []
-            for field in ("observations", "events", "screen_text", "interpretations"):
-                for item in structured_result.get(field, []):
-                    if not isinstance(item, dict):
-                        continue
-                    text_value = item.get("text") or item.get("label")
-                    if text_value:
-                        start = item.get("start_sec")
-                        end = item.get("end_sec")
-                        interval = f" ({start}–{end} сек)" if start is not None and end is not None else ""
-                        visual_facts.append(f"{field}{interval}: {text_value}")
-            speech_facts = sample_for_coverage([
-                f"{item.get('start_sec', '?')}–{item.get('end_sec', '?')} сек: {item.get('text', '')}"
-                for item in transcript_segments if item.get("text")
-            ], 80)
-            if not speech_facts and transcript.strip():
-                speech_facts = [f"полная транскрипция: {transcript.strip()[:12000]}"]
-            visual_facts = sample_for_coverage(visual_facts, 60)
-            audio_facts = sample_for_coverage([
-                f"{item.get('label', '')} ({item.get('score') or 0})"
-                for item in audio_events if item.get("label")
-            ], 60)
-            synthesis_context = (
-                "Визуальная сводка:\n" + visual_summary +
-                "\n\nВизуальные факты:\n" + "\n".join(visual_facts) +
-                "\n\nРечь по сегментам:\n" + "\n".join(speech_facts) +
-                "\n\nЗвуковые события:\n" + ", ".join(audio_facts)
-            )
-            synthesis_question = (
-                "Составь единую содержательную сводку этого видео по всем приведённым данным. "
-                "Покрой начало, середину и конец записи, если такие фрагменты есть. "
-                "Не смешивай речь с визуальными наблюдениями, не выдумывай факты и не "
-                "упоминай внутренние названия полей. Верни только готовый текст сводки на русском языке."
-            )
-            try:
-                synthesis_summary = _invoke_cancelable(
-                    run_qwen_synthesis,
-                    synthesis_question,
-                    synthesis_context,
-                    settings=processing_settings,
-                    mode="synthesis",
+            def generate_summary(question: str, context: str) -> Optional[str]:
+                return _invoke_cancelable(
+                    run_qwen_synthesis, question, context,
+                    settings=processing_settings, mode="synthesis",
                     cancel_check=lambda: check_cancellation(job_id),
                 )
-            except Exception as exc:
-                warnings.append(f"Общая сводка не сформирована: {exc}")
+
+            synthesis_summary, synthesis_audit = summarize_all_evidence(
+                structured_result, transcript, transcript_segments, audio_events,
+                settings=processing_settings, generate=generate_summary,
+                cancel_check=lambda: check_cancellation(job_id), cancelled_error=JobCancelled,
+                progress=lambda done, total: model_heartbeat(job_id, "synthesis"),
+            )
+            warnings.extend(synthesis_audit["warnings"])
         structured_result = _synthesize_multimodal_result(
             structured_result,
             transcript,
@@ -932,11 +897,13 @@ def process_asset(
             audio_enabled=bool(processing_settings.get("enable_audio_events", False)),
             summary_text=synthesis_summary,
         )
+        if synthesis_audit is not None:
+            structured_result["synthesis"].update(synthesis_audit)
         summary = str(structured_result.get("summary") or summary)
+        synthesis_complete = structured_result["synthesis"]["status"] == "completed"
         mark_stage(
-            "synthesis",
-            "success",
-            "summary_ready" if synthesis_summary else "evidence_merged_fallback",
+            "synthesis", "success" if synthesis_complete else "partial",
+            "summary_ready" if synthesis_complete else "summary_incomplete",
         )
         structured_result["stage_results"] = stage_results
         current_stage = "indexing"

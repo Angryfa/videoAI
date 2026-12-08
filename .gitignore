@@ -6,8 +6,16 @@ __pycache__/
 .env.*
 !.env.example
 config/app.json
-data/
-data/logs/
+!config/app.json
+data/*
+data/app.db
+!data/logs/
+!data/logs/**
+!data/models/
+!data/models/**
+data/models/hf-cache/
+data/models/**/weights.safetensors
+data/models/whisper-large-v3-turbo/config.json
 uploads/
 *.db
 .DS_Store
@@ -15,3 +23,4 @@ uploads/
 ROADMAP.md
 docs/acceptance-checklist.md
 videoAI_FIX_PLAN.md
+videoAI_REVIEW_*.md

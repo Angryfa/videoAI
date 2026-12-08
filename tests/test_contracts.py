@@ -16,7 +16,7 @@ from app.models.qwen import parse_qwen_visual_result
 import app.models.embedding as embedding
 from app.models.embedding import _normalize_vectors
 from app.schemas import UUIDString
-from app.services.media import effective_segment_seconds, normalize_audio_events
+from app.services.media import effective_segment_seconds, normalize_audio_events, video_segment_ranges
 from app.services.question_answer import _is_asset_count_question, _validate_answer_citations
 from app.services.search import _valid_vector, collect_question_sources
 from app.workers.analysis import _synthesize_multimodal_result, _upsert_events, _upsert_segments, _verify_speech_quotes
@@ -24,6 +24,13 @@ from app.workers.runtime import recover_interrupted_jobs
 
 
 class ContractTests(unittest.TestCase):
+    def test_video_segment_ranges_skip_rounding_only_tail(self) -> None:
+        ranges = video_segment_ranges(600.012, 30, 2)
+        self.assertEqual(len(ranges), 20)
+        self.assertAlmostEqual(ranges[-1][0], 570.0)
+        self.assertAlmostEqual(ranges[-1][1], 600.012)
+        self.assertTrue(all(end > start for start, end in ranges))
+
     def test_multimodal_result_marks_visual_evidence_available(self) -> None:
         result = _synthesize_multimodal_result(
             {

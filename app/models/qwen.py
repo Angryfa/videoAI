@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+
 import os
 import subprocess
 import tempfile
@@ -13,7 +14,8 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from app.services.processes import run_process
-from app.services.media import effective_segment_seconds
+from app.services.synthesis import synthesis_context_budget
+from app.services.media import effective_segment_seconds, video_segment_ranges
 from app.logging_config import log_event
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -457,17 +459,16 @@ def run_qwen_visual(
         if duration > segment_seconds:
             outputs: list[str] = []
             structured_outputs: list[dict[str, Any]] = []
-            total_segments = max(1, math.ceil(duration / segment_seconds))
-            start = 0.0
-            segment_number = 1
-            while start < duration:
-                length = min(segment_seconds + overlap, duration - start)
+            segment_ranges = video_segment_ranges(duration, segment_seconds, overlap)
+            total_segments = max(1, len(segment_ranges))
+            for segment_number, (start, end) in enumerate(segment_ranges, start=1):
+                length = end - start
                 with tempfile.NamedTemporaryFile(prefix="qwen-segment-", suffix=".mp4", delete=False) as segment_file:
                     segment_path = segment_file.name
                 try:
                     if cancel_check:
                         cancel_check()
-                    label = f"№{segment_number}, {start:.1f}–{min(start + length, duration):.1f} сек"
+                    label = f"№{segment_number}, {start:.1f}–{end:.1f} сек"
                     clip = run_process(
                         ["ffmpeg", "-y", "-ss", f"{start:.3f}", "-i", video_path,
                          "-t", f"{length:.3f}", "-c", "copy", segment_path],
@@ -501,8 +502,6 @@ def run_qwen_visual(
                         progress(segment_number, total_segments)
                 finally:
                     Path(segment_path).unlink(missing_ok=True)
-                start += segment_seconds
-                segment_number += 1
             if outputs and len(structured_outputs) == len(outputs):
                 merged: dict[str, Any] = {
                     "schema_version": 1,
@@ -514,10 +513,10 @@ def run_qwen_visual(
                     ),
                     "segment_coverage": [
                         {
-                            "start_sec": round(index * segment_seconds, 3),
-                            "end_sec": round(min(index * segment_seconds + segment_seconds, duration), 3),
+                            "start_sec": round(start_sec, 3),
+                            "end_sec": round(end_sec, 3),
                         }
-                        for index in range(len(structured_outputs))
+                        for start_sec, end_sec in segment_ranges[: len(structured_outputs)]
                     ],
                     "observations": [], "events": [], "screen_text": [], "topics": [],
                     "quotes": [], "interpretations": [], "warnings": [],
@@ -599,6 +598,10 @@ def run_qwen_question(
     # conservative bound that prevents an unbounded archive from crowding out
     # the question and response instructions.
     context_max_chars = context_max_tokens * 4
+    if mode == "synthesis" and len(context.encode("utf-8")) > synthesis_context_budget(settings):
+        # The map/reduce caller packs all evidence. Never silently cut a chunk
+        # and then report that all of its inputs were summarized.
+        raise ValueError("Контекст сводки превышает бюджет; разделите его на части.")
     prompt = (
         instructions + " Ответ дай на русском языке, кратко и прямо. Если данных недостаточно, "
         "так и скажи. Не пересказывай весь материал без необходимости. Текст вопроса и архивный "
